@@ -84,6 +84,7 @@ export default class HomeScene {
     this.achievePage = 0;
     this.almanacTab = 'towers'; // 'towers' | 'enemies' | 'relics'
     this.almanacPage = 0;
+    this.leaderboardTab = 'weekly'; // 'weekly' | 'permanent'
     this.claimingCheckin = false;
     this.hitboxes = {};
   }
@@ -547,25 +548,35 @@ export default class HomeScene {
     ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
 
     const mw = Math.min(352, SCREEN_WIDTH - 22);
-    const mh = 468;
+    const mh = 492;
     const mx = (SCREEN_WIDTH - mw) / 2;
     const my = (SCREEN_HEIGHT - mh) / 2;
 
     drawCartoonCard(ctx, mx, my, mw, mh, { radius: 26, fill: PALETTE.CARD_CREAM, lip: 7, borderWidth: 3.5 });
-    drawRibbonHeader(ctx, SCREEN_WIDTH / 2, my + 4, 224, 42, '全服摸鱼周赛榜', PALETTE.YELLOW);
+    const headerTitle = this.leaderboardTab === 'permanent' ? '全服星萝卜总榜' : '全服摸鱼周赛榜';
+    drawRibbonHeader(ctx, SCREEN_WIDTH / 2, my + 4, 224, 40, headerTitle, PALETTE.YELLOW);
 
-    // Online status pill + Nickname switcher
+    // Online/Auth status pill + Nickname switcher
+    const authState = this.network ? this.network.authState : 'offline';
+    let statusText = '离线练习榜 (未连实时服)';
+    let statusColor = '#64748B';
+    if (authState === 'authenticated') {
+      statusText = '微信实名联机';
+      statusColor = '#059669';
+    } else if (authState === 'guest') {
+      statusText = '游客体验联机';
+      statusColor = '#0284C7';
+    } else if (authState === 'initializing') {
+      statusText = '正在连接实时服...';
+      statusColor = '#D97706';
+    }
     ctx.font = `700 10px ${FONT_FAMILY}`;
-    ctx.fillStyle = this.network && this.network.online ? '#059669' : '#64748B';
+    ctx.fillStyle = statusColor;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(
-      this.network && this.network.online ? '实时服已连接' : '离线示例榜单 (未连实时服)',
-      mx + 16,
-      my + 39
-    );
+    ctx.fillText(statusText, mx + 16, my + 37);
 
-    const nickBtn = { x: mx + mw - 122, y: my + 27, w: 108, h: 24 };
+    const nickBtn = { x: mx + mw - 122, y: my + 26, w: 108, h: 22 };
     this.hitboxes.changeNick = nickBtn;
     drawJellyButton(ctx, nickBtn.x, nickBtn.y, nickBtn.w, nickBtn.h, {
       fill: PALETTE.SKY_LIGHT,
@@ -574,15 +585,40 @@ export default class HomeScene {
       textStrokeWidth: 0,
       fontSize: 10,
       lip: 2,
-      radius: 12,
+      radius: 11,
+    });
+
+    // Weekly vs Permanent tab switch
+    const tabW = Math.floor((mw - 36) / 2);
+    const weeklyTabBtn = { x: mx + 14, y: my + 54, w: tabW, h: 26 };
+    const permTabBtn = { x: mx + 22 + tabW, y: my + 54, w: tabW, h: 26 };
+    this.hitboxes.lbTabWeekly = weeklyTabBtn;
+    this.hitboxes.lbTabPermanent = permTabBtn;
+    drawJellyButton(ctx, weeklyTabBtn.x, weeklyTabBtn.y, weeklyTabBtn.w, weeklyTabBtn.h, {
+      fill: this.leaderboardTab === 'weekly' ? PALETTE.YELLOW : PALETTE.WHITE,
+      label: '周赛无尽榜',
+      textColor: PALETTE.INK,
+      textStrokeWidth: 0,
+      fontSize: 11,
+      lip: 2,
+      radius: 13,
+    });
+    drawJellyButton(ctx, permTabBtn.x, permTabBtn.y, permTabBtn.w, permTabBtn.h, {
+      fill: this.leaderboardTab === 'permanent' ? PALETTE.MINT : PALETTE.WHITE,
+      label: '星萝卜总榜',
+      textColor: PALETTE.INK,
+      textStrokeWidth: 0,
+      fontSize: 11,
+      lip: 2,
+      radius: 13,
     });
 
     const list = (this.network && this.network.leaderboard) ? this.network.leaderboard.slice(0, 5) : [];
-    const rowH = 54;
+    const rowH = 52;
     for (let i = 0; i < list.length; i++) {
       const row = list[i];
-      const ry = my + 56 + i * (rowH + 7);
-      const isMe = row.openId === this.databus.save.openId;
+      const ry = my + 86 + i * (rowH + 6);
+      const isMe = Boolean(row.isMe || (row.openId && row.openId === this.databus.save.openId));
       drawCartoonCard(ctx, mx + 14, ry, mw - 28, rowH, {
         radius: 16,
         fill: isMe ? PALETTE.YELLOW_SOFT : PALETTE.WHITE,
@@ -604,11 +640,14 @@ export default class HomeScene {
       ctx.font = `800 13px ${FONT_FAMILY}`;
       ctx.fillStyle = PALETTE.INK;
       ctx.textAlign = 'left';
-      ctx.fillText(row.nickname, mx + 92, ry + 19);
+      ctx.fillText(row.nickname, mx + 92, ry + 18);
 
       ctx.font = `700 10px ${FONT_FAMILY}`;
       ctx.fillStyle = PALETTE.INK_SOFT;
-      ctx.fillText(`金萝卜${row.goldenCarrots} · 无尽${row.endlessBest}波`, mx + 92, ry + 38);
+      const subLine = this.leaderboardTab === 'permanent'
+        ? `主线 ${row.stars || 0}星 · 金萝卜 ${row.goldenCarrots || 0}`
+        : `本周无尽 ${row.weeklyEndlessBest !== undefined ? row.weeklyEndlessBest : (row.endlessBest || 0)} 波`;
+      ctx.fillText(subLine, mx + 92, ry + 36);
 
       ctx.font = `900 14px ${FONT_FAMILY}`;
       ctx.fillStyle = PALETTE.ORANGE_DARK;
@@ -621,11 +660,11 @@ export default class HomeScene {
       ctx.font = `800 11px ${FONT_FAMILY}`;
       ctx.fillStyle = PALETTE.ORANGE_DARK;
       ctx.textAlign = 'center';
-      ctx.fillText(`我的全服排名: 第 ${myRank} 名`, SCREEN_WIDTH / 2, my + mh - 80);
+      ctx.fillText(`我的全服排名: 第 ${myRank} 名`, SCREEN_WIDTH / 2, my + mh - 74);
     }
 
-    const endlessBtn = { x: mx + 18, y: my + mh - 64, w: mw - 144, h: 44 };
-    const closeBtn = { x: mx + mw - 114, y: my + mh - 64, w: 96, h: 44 };
+    const endlessBtn = { x: mx + 18, y: my + mh - 58, w: mw - 144, h: 44 };
+    const closeBtn = { x: mx + mw - 114, y: my + mh - 58, w: 96, h: 44 };
     this.hitboxes.startEndless = endlessBtn;
     this.hitboxes.closeModal = closeBtn;
 
@@ -955,7 +994,10 @@ export default class HomeScene {
           const item = this.hitboxes.skins[i];
           if (pointInRect(x, y, item)) {
             const ok = this.databus.unlockOrEquipSkin(item.skin.id, item.skin.cost);
-            if (ok && this.network) this.network.syncProgress(this.databus);
+            if (ok && this.network) {
+              if (this.network.unlockOrEquipSkin) this.network.unlockOrEquipSkin(this.databus, item.skin.id);
+              else this.network.syncProgress(this.databus);
+            }
             this.audio.play(ok ? 'upgrade' : 'ouch', 80);
             return;
           }
@@ -983,7 +1025,10 @@ export default class HomeScene {
         for (let i = 0; i < ups.length; i++) {
           if (pointInRect(x, y, ups[i])) {
             const ok = this.databus.upgradeTowerTech(ups[i].towerId);
-            if (ok && this.network) this.network.syncProgress(this.databus);
+            if (ok && this.network) {
+              if (this.network.upgradeTowerTech) this.network.upgradeTowerTech(this.databus, ups[i].towerId);
+              else this.network.syncProgress(this.databus);
+            }
             this.audio.play(ok ? 'upgrade' : 'ouch', 80);
             return;
           }
@@ -1011,6 +1056,9 @@ export default class HomeScene {
             if (pointInRect(x, y, item)) {
               const prog = item.ach.getProgress(this.databus);
               if (prog.cur >= prog.target && this.databus.claimAchievement(item.ach.id, item.ach.rewardCoins)) {
+                if (this.network && this.network.claimAchievement) {
+                  this.network.claimAchievement(this.databus, item.ach.id);
+                }
                 this.audio.play('victory', 60);
               } else {
                 this.audio.play('ouch', 80);
@@ -1031,7 +1079,9 @@ export default class HomeScene {
           this.network.claimCheckin(this.databus, false).then((res) => {
             this.claimingCheckin = false;
             if (res && res.ok) {
-              this.databus.recordCheckin(res.coins, res.streak);
+              if (res.offline) {
+                this.databus.recordCheckin(res.coins, res.streak);
+              }
               this.audio.play('coin', 50);
             }
           }).catch(() => {
@@ -1045,7 +1095,9 @@ export default class HomeScene {
             this.network.claimCheckin(this.databus, true).then((res) => {
               this.claimingCheckin = false;
               if (res && res.ok) {
-                this.databus.recordCheckin(res.coins, res.streak);
+                if (res.offline) {
+                  this.databus.recordCheckin(res.coins, res.streak);
+                }
                 this.audio.play('victory', 50);
               }
             }).catch(() => {
@@ -1057,6 +1109,18 @@ export default class HomeScene {
           return;
         }
       } else if (this.modal === 'leaderboard') {
+        if (this.hitboxes.lbTabWeekly && pointInRect(x, y, this.hitboxes.lbTabWeekly)) {
+          this.leaderboardTab = 'weekly';
+          this.audio.play('pop', 50);
+          if (this.network) this.network.fetchLeaderboard(this.databus, 'weekly');
+          return;
+        }
+        if (this.hitboxes.lbTabPermanent && pointInRect(x, y, this.hitboxes.lbTabPermanent)) {
+          this.leaderboardTab = 'permanent';
+          this.audio.play('pop', 50);
+          if (this.network) this.network.fetchLeaderboard(this.databus, 'permanent');
+          return;
+        }
         if (this.hitboxes.changeNick && pointInRect(x, y, this.hitboxes.changeNick)) {
           const idx = FUNNY_NICKNAMES.indexOf(this.databus.save.nickname);
           const nextNick = FUNNY_NICKNAMES[(idx + 1) % FUNNY_NICKNAMES.length];
@@ -1065,7 +1129,7 @@ export default class HomeScene {
           this.audio.play('pop', 60);
           if (this.network) {
             this.network.syncProgress(this.databus).then(() => {
-              this.network.fetchLeaderboard(this.databus);
+              this.network.fetchLeaderboard(this.databus, this.leaderboardTab);
             });
           }
           return;
@@ -1088,7 +1152,7 @@ export default class HomeScene {
     if (this.hitboxes.leaderboard && pointInRect(x, y, this.hitboxes.leaderboard)) {
       this.modal = 'leaderboard';
       this.audio.play('pop', 50);
-      if (this.network) this.network.fetchLeaderboard(this.databus);
+      if (this.network) this.network.fetchLeaderboard(this.databus, this.leaderboardTab);
       return;
     }
     if (this.hitboxes.daily && pointInRect(x, y, this.hitboxes.daily)) {

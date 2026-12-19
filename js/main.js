@@ -21,6 +21,7 @@ export default class Main {
     this.scene = null;
     this.lastTime = Date.now();
     this.aniId = 0;
+    this.boundLoop = this.loop.bind(this);
 
     this.network.initSession(this.databus);
     this.showHome();
@@ -30,6 +31,7 @@ export default class Main {
   }
 
   showHome() {
+    if (this.scene && this.scene.cleanup) this.scene.cleanup();
     this.scene = new HomeScene(
       this.databus,
       this.network,
@@ -41,6 +43,7 @@ export default class Main {
   }
 
   showStages(chapterIdx) {
+    if (this.scene && this.scene.cleanup) this.scene.cleanup();
     this.scene = new StageSelectScene(
       chapterIdx,
       this.databus,
@@ -52,6 +55,7 @@ export default class Main {
   }
 
   startBattle(levelId, opts) {
+    if (this.scene && this.scene.cleanup) this.scene.cleanup();
     if (!opts || !opts.endless) {
       this.databus.selectedLevelId = levelId;
     }
@@ -149,6 +153,6 @@ export default class Main {
       this.scene.render(ctx);
     }
 
-    this.aniId = requestAnimationFrame(this.loop.bind(this));
+    this.aniId = requestAnimationFrame(this.boundLoop);
   }
 }

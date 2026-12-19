@@ -1,6 +1,10 @@
 import { PALETTE, FONT_FAMILY } from '../config/theme';
 import { drawOutlinedText, drawRibbonHeader } from '../ui/kit';
 
+const MAX_PARTICLES = 180;
+const MAX_TEXTS = 40;
+const MAX_COINS = 32;
+
 export default class ParticleSystem {
   constructor() {
     this.particles = [];
@@ -12,9 +16,22 @@ export default class ParticleSystem {
     this.nukeFlashTimer = 0;
   }
 
+  clear() {
+    this.particles.length = 0;
+    this.texts.length = 0;
+    this.flyingCoins.length = 0;
+    this.bannerText = '';
+    this.bannerTimer = 0;
+    this.freezeScreenTimer = 0;
+    this.nukeFlashTimer = 0;
+  }
+
   burst(x, y, color, count) {
     const n = count || 8;
     for (let i = 0; i < n; i++) {
+      if (this.particles.length >= MAX_PARTICLES) {
+        this.particles.shift();
+      }
       const ang = (Math.PI * 2 * i) / n + Math.random() * 0.5;
       const spd = 45 + Math.random() * 110;
       this.particles.push({
@@ -31,6 +48,9 @@ export default class ParticleSystem {
   }
 
   spawnFloatingText(x, y, text, color, size) {
+    if (this.texts.length >= MAX_TEXTS) {
+      this.texts.shift();
+    }
     this.texts.push({
       x,
       y,
@@ -46,6 +66,9 @@ export default class ParticleSystem {
   spawnFlyingCoins(x, y, targetX, targetY, count) {
     const n = Math.min(count || 4, 8);
     for (let i = 0; i < n; i++) {
+      if (this.flyingCoins.length >= MAX_COINS) {
+        this.flyingCoins.shift();
+      }
       this.flyingCoins.push({
         startX: x + (Math.random() - 0.5) * 18,
         startY: y + (Math.random() - 0.5) * 18,

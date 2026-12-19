@@ -11,13 +11,13 @@
   - 第 3 章：赛博星夜城（3-1 ~ 3-6）
   - 第 4 章：海底摸鱼馆（4-1 ~ 4-6）
 - **整活机制与肉鸽构筑**：
-  - 6 种特色炮塔（泡泡加特林、太阳花大喇叭、冰镇柠檬塔、广场舞大风车、噼里啪啦电柱、追命窜天猴），支持图鉴 Lv.1~5 永久科研与 Lv.5 觉醒加成。
+  - 6 种特色炮塔（泡泡加特林、太阳花大喇叭、冰镇柠檬塔、广场舞大风车、噼里啪啦电柱、追命窜天猴），支持图鉴 Lv.1~8 永久科研与 Lv.5 觉醒 + Lv.6~8 大师精研加成。
   - 盲盒开塔/暴富/冻屏、煤气罐连锁爆破、冰冻罐群体暴雪、WiFi 攻速超频格与虫洞折跃。
   - 12 种波间三选一脑洞秘宝与 7 项成长成就。
 - **流量主无感化变现接入**：
   - `AdManager` 严格校验微信 `adUnitId` 与加载就绪状态；**未接入或加载未就绪时自动无感隐藏全部广告按钮与引导提示，且绝不模拟发奖**；正式接入并加载成功后自动显现激励与温和插屏变现位。
 - **独立 Node.js 后端（非云开发）**：
-  - `server/server.js` 零第三方依赖，提供 `/api/config`、`/api/login`、`/api/sync`、`/api/checkin`、`/api/leaderboard`、`/api/ad-event`，支持断网自动无缝降级单机运行。
+  - `server/server.js` 零第三方依赖，提供鉴权与权威结算接口（`/api/config`、`/api/login`、`/api/auth/refresh`、`/api/profile`、`/api/level/complete`、`/api/level/double`、`/api/tower/upgrade`、`/api/skin/unlock`、`/api/achievement/claim`、`/api/checkin`、`/api/endless/start`、`/api/endless/finish`、`/api/leaderboard`、`/api/ad-event`），支持断网自动无缝降级单机运行。
 
 ## 目录结构
 
@@ -44,9 +44,11 @@
 ### 1. 小游戏客户端
 使用**微信开发者工具**导入项目根目录即可预览调试。上线前请在 `js/config/ads.js` 中替换真实流量主 `adUnitId` 与正式 HTTPS 后端域名。
 
-### 2. 联机后端（可选）
+### 2. 联机后端与测试（可选）
 ```bash
 cd server
-node server.js
+npm start      # 默认监听 127.0.0.1:3000
+npm test       # 运行服务端自动化单测与接口集成测试 (node:test)
+npm run check  # 服务端测试 + 24关配置校验
 ```
-默认监听 `http://127.0.0.1:3000`。
+默认监听 `http://127.0.0.1:3000`（生产环境 `NODE_ENV=production` 需配置 `WX_APP_ID`、`WX_APP_SECRET` 与 >= 16 位 `TOKEN_SECRET`）。

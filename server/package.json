@@ -4,7 +4,11 @@
   "description": "Standalone lightweight Node.js backend for Carrot TD WeChat Mini Game (no CloudBase).",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test tests/*.test.mjs",
+    "test:server": "node --test tests/*.test.mjs",
+    "validate:levels": "node scripts/validate-levels.mjs",
+    "check": "npm test && npm run validate:levels"
   },
   "engines": {
     "node": ">=18.0.0"

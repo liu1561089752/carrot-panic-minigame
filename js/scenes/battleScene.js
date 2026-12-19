@@ -109,6 +109,7 @@ export default class BattleScene {
       towerTech: this.databus.save.towerTech,
     };
     this.pickedRelics = [];
+    this.relicStacks = {};
 
     const endWp = this.level.waypoints[this.level.waypoints.length - 1];
     this.carrot = new Carrot(endWp[0], endWp[1], this.level.carrotHp, skin.id);
@@ -129,6 +130,7 @@ export default class BattleScene {
       const bonusRelic = startPool[Math.floor(Math.random() * startPool.length)] || RELIC_POOL[0];
       if (bonusRelic) {
         this.pickedRelics.push(bonusRelic);
+        this.relicStacks[bonusRelic.id] = (this.relicStacks[bonusRelic.id] || 0) + 1;
         bonusRelic.apply(this.mods, this);
         this.particles.showBanner(`开局补给: +100G & ${bonusRelic.title}!`, 2.0);
       }
@@ -143,10 +145,27 @@ export default class BattleScene {
     this.focusTarget = null;
 
     this.waveIndex = 0;
+    this.lastClearedWave = 0;
     this.waveCooldown = 3.0;
     this.spawnGroups = [];
+    this.waveState = 'intermission'; // intermission | spawning | combat | completed
     this.waveRunning = false;
     this.allWavesDone = false;
+    this.endlessSubmitted = false;
+
+    this.boundTowerAttack = this.handleTowerAttack.bind(this);
+    this.boundProjHit = this.handleProjectileHit.bind(this);
+    this.boundSplashBoom = this.handleSplashBoom.bind(this);
+    this.enemyCallbacks = {
+      onEnemyKilled: (dead) => this.onEnemyDead(dead),
+      onPortalWarp: (warped) => {
+        const p = this.gridToPx(warped.col, warped.row);
+        warped.x = p.x;
+        warped.y = p.y;
+        this.particles.burst(p.x, p.y, '#A78BFA', 8);
+        this.particles.spawnFloatingText(p.x, p.y - 18, '虫洞瞬移!', '#C4B5FD', 12);
+      },
+    };
 
     this.freezeCd = 0;
     this.nukeCd = 0;
@@ -164,6 +183,8 @@ export default class BattleScene {
     this.allObstaclesBonusGiven = false;
     this.endlessCoinsAwarded = 0;
     this.endlessRunToken = '';
+    this.runObstaclesCleared = 0;
+    this.runMysteryBoxesCleared = 0;
     this.rewardSummary = null;
     this.uiHitboxes = {};
 
@@ -245,12 +266,12 @@ export default class BattleScene {
     }
 
     for (let i = 0; i < this.towers.length; i++) {
-      this.towers[i].update(dt, this.enemies, this.obstacles, this.focusTarget, this.mods, this.handleTowerAttack.bind(this));
+      this.towers[i].update(dt, this.enemies, this.obstacles, this.focusTarget, this.mods, this.boundTowerAttack);
     }
 
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
-      p.update(dt, this.enemies, this.obstacles, this.cellSize, this.handleProjectileHit.bind(this), this.handleSplashBoom.bind(this));
+      p.update(dt, this.enemies, this.obstacles, this.cellSize, this.boundProjHit, this.boundSplashBoom);
       if (!p.alive) this.projectiles.splice(i, 1);
     }
 
@@ -262,16 +283,7 @@ export default class BattleScene {
     let dangerNearCarrot = false;
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const e = this.enemies[i];
-      e.update(dt, this.enemies, {
-        onEnemyKilled: (dead) => this.onEnemyDead(dead),
-        onPortalWarp: (warped) => {
-          const p = this.gridToPx(warped.col, warped.row);
-          warped.x = p.x;
-          warped.y = p.y;
-          this.particles.burst(p.x, p.y, '#A78BFA', 8);
-          this.particles.spawnFloatingText(p.x, p.y - 18, '虫洞瞬移!', '#C4B5FD', 12);
-        },
-      });
+      e.update(dt, this.enemies, this.enemyCallbacks);
       const px = this.gridToPx(e.col, e.row);
       e.x = px.x;
       e.y = px.y;
@@ -329,9 +341,13 @@ export default class BattleScene {
   }
 
   updateWaves(dt) {
-    if (!this.isEndless && this.allWavesDone) return;
+    if (!this.isEndless && this.allWavesDone) {
+      this.waveState = 'completed';
+      this.waveRunning = false;
+      return;
+    }
 
-    if (!this.waveRunning) {
+    if (this.waveState === 'intermission') {
       if (this.enemies.length === 0) {
         this.waveCooldown -= dt;
         if (this.waveCooldown <= 0) {
@@ -341,39 +357,46 @@ export default class BattleScene {
       return;
     }
 
-    let anyRemaining = false;
-    for (let i = 0; i < this.spawnGroups.length; i++) {
-      const g = this.spawnGroups[i];
-      if (g.remaining <= 0) continue;
-      anyRemaining = true;
-      g.timer -= dt;
-      if (g.timer <= 0) {
-        g.timer = g.interval;
-        g.remaining -= 1;
-        this.spawnEnemy(g.type);
+    if (this.waveState === 'spawning') {
+      let anyRemaining = false;
+      for (let i = 0; i < this.spawnGroups.length; i++) {
+        const g = this.spawnGroups[i];
+        if (g.remaining <= 0) continue;
+        anyRemaining = true;
+        g.timer -= dt;
+        if (g.timer <= 0) {
+          g.timer = g.interval;
+          g.remaining -= 1;
+          this.spawnEnemy(g.type);
+        }
+      }
+      if (!anyRemaining) {
+        this.waveState = 'combat';
       }
     }
 
-    if (!anyRemaining) {
+    if (this.waveState === 'combat' && this.enemies.length === 0) {
       this.waveRunning = false;
-      if (this.isEndless) {
-        this.databus.recordEndlessWave(this.waveIndex);
-      }
+      this.lastClearedWave = this.waveIndex;
+
       if (!this.isEndless && this.waveIndex >= this.level.waves.length) {
         this.allWavesDone = true;
+        this.waveState = 'completed';
+        return;
+      }
+
+      this.waveState = 'intermission';
+      if (this.skin.waveGold > 0) {
+        this.gold += this.skin.waveGold;
+        const cp = this.carrotPx();
+        this.particles.spawnFloatingText(cp.x, cp.y - 34, `+${this.skin.waveGold}财神金`, PALETTE.YELLOW, 12);
+      }
+      const relicWaves = this.level.relicWaves || [];
+      const triggerRelic = this.isEndless ? (this.waveIndex % 2 === 0) : (relicWaves.indexOf(this.waveIndex) >= 0);
+      if (triggerRelic) {
+        this.openRelicChoice();
       } else {
-        if (this.skin.waveGold > 0) {
-          this.gold += this.skin.waveGold;
-          const cp = this.carrotPx();
-          this.particles.spawnFloatingText(cp.x, cp.y - 34, `+${this.skin.waveGold}财神金`, PALETTE.YELLOW, 12);
-        }
-        const relicWaves = this.level.relicWaves || [];
-        const triggerRelic = this.isEndless ? (this.waveIndex % 2 === 0) : (relicWaves.indexOf(this.waveIndex) >= 0);
-        if (triggerRelic) {
-          this.openRelicChoice();
-        } else {
-          this.waveCooldown = 2.2;
-        }
+        this.waveCooldown = 2.2;
       }
     }
   }
@@ -386,12 +409,15 @@ export default class BattleScene {
     } else {
       if (this.waveIndex >= this.level.waves.length) {
         this.allWavesDone = true;
+        this.waveState = 'completed';
+        this.waveRunning = false;
         return;
       }
       waveDef = this.level.waves[this.waveIndex];
       this.waveIndex += 1;
     }
 
+    this.waveState = 'spawning';
     this.waveRunning = true;
     this.spawnGroups = [];
     let hasBoss = false;
@@ -409,7 +435,7 @@ export default class BattleScene {
   }
 
   callWaveEarly() {
-    if (this.waveRunning || this.enemies.length > 0 || (!this.isEndless && this.allWavesDone)) return;
+    if (this.waveRunning || this.relicChoices || this.enemies.length > 0 || (!this.isEndless && this.allWavesDone)) return;
     this.gold += 15;
     this.audio.play('coin', 50);
     const ct = this.coinTargetPos();
@@ -596,6 +622,10 @@ export default class BattleScene {
 
   onObstacleDestroyed(obs) {
     if (this.focusTarget === obs) this.focusTarget = null;
+    this.runObstaclesCleared += 1;
+    if (obs.type === 'mystery_box') {
+      this.runMysteryBoxesCleared += 1;
+    }
     if (this.databus.recordObstacleCleared) {
       this.databus.recordObstacleCleared(obs.type === 'mystery_box');
     }
@@ -713,13 +743,8 @@ export default class BattleScene {
 
   openRelicChoice() {
     const eligible = RELIC_POOL.filter((r) => {
-      if (r.id === 'crit_art' && this.mods.critChance >= 0.75) return false;
-      if (r.id === 'double_coin' && this.mods.doubleCoinChance >= 0.6) return false;
-      if (r.id === 'discount' && this.mods.costDiscount <= 0.5) return false;
-      if (r.id === 'ammo' && this.mods.damageMult >= 3.5) return false;
-      if (r.id === 'coffee' && this.mods.fireRateMult >= 3.0) return false;
-      if (r.id === 'scope' && this.mods.rangeMult >= 2.0) return false;
-      if (r.id === 'cold_wave' && this.mods.skillCooldownMult <= 0.4) return false;
+      const stacks = this.relicStacks[r.id] || 0;
+      if (r.maxStacks && stacks >= r.maxStacks) return false;
       return true;
     });
     const pool = (eligible.length >= 3 ? eligible : RELIC_POOL).slice();
@@ -737,6 +762,7 @@ export default class BattleScene {
 
   pickRelic(relic) {
     this.pickedRelics.push(relic);
+    this.relicStacks[relic.id] = (this.relicStacks[relic.id] || 0) + 1;
     relic.apply(this.mods, this);
     this.relicChoices = null;
     this.waveCooldown = 1.2;
@@ -825,23 +851,64 @@ export default class BattleScene {
     const rewardCoins = alreadyCleared ? Math.round(baseCoins * 0.5) : baseCoins;
     this.rewardSummary = { stars, goldenCarrot, allClear, rewardCoins, alreadyCleared };
     this.databus.recordLevelWin(this.level.id, stars, goldenCarrot, allClear, rewardCoins);
-    if (this.network) this.network.syncProgress(this.databus);
+    if (this.network) {
+      if (this.network.completeLevel) {
+        this.network.completeLevel(this.databus, {
+          levelId: this.level.id,
+          stars,
+          goldenCarrot,
+          allClear,
+          rewardCoins,
+          obstaclesCleared: this.runObstaclesCleared,
+          mysteryBoxesCleared: this.runMysteryBoxesCleared,
+        });
+      } else {
+        this.network.syncProgress(this.databus);
+      }
+    }
+  }
+
+  finalizeEndlessRun() {
+    if (!this.isEndless || this.endlessSubmitted) return;
+    this.endlessSubmitted = true;
+    const clearedWaves = this.lastClearedWave;
+    this.databus.recordEndlessWave(clearedWaves);
+    const totalEarned = clearedWaves * 25;
+    const deltaCoins = Math.max(0, totalEarned - this.endlessCoinsAwarded);
+    if (deltaCoins > 0) {
+      this.databus.addCoins(deltaCoins);
+      this.endlessCoinsAwarded += deltaCoins;
+    }
+    this.rewardSummary = { endlessWaves: clearedWaves, rewardCoins: totalEarned };
+    if (this.network) {
+      if (this.network.finishEndlessRun) {
+        this.network.finishEndlessRun(this.databus, clearedWaves, this.endlessRunToken, {
+          obstaclesCleared: this.runObstaclesCleared,
+          mysteryBoxesCleared: this.runMysteryBoxesCleared,
+        });
+      } else {
+        this.network.syncProgress(this.databus, { endlessRunToken: this.endlessRunToken });
+      }
+    }
   }
 
   triggerLose() {
     this.resultState = 'lose';
     this.audio.play('ouch', 100);
     if (this.isEndless) {
-      const clearedWaves = Math.max(0, this.waveIndex - 1);
-      this.databus.recordEndlessWave(clearedWaves);
+      const clearedWaves = this.lastClearedWave;
       const totalEarned = clearedWaves * 25;
-      const deltaCoins = Math.max(0, totalEarned - this.endlessCoinsAwarded);
-      if (deltaCoins > 0) {
-        this.databus.addCoins(deltaCoins);
-        this.endlessCoinsAwarded += deltaCoins;
-      }
       this.rewardSummary = { endlessWaves: clearedWaves, rewardCoins: totalEarned };
-      if (this.network) this.network.syncProgress(this.databus, { endlessRunToken: this.endlessRunToken });
+      const canRevive = !this.adUsedThisRun && Boolean(this.adManager && this.adManager.isRewardedAvailable());
+      if (!canRevive) {
+        this.finalizeEndlessRun();
+      }
+    }
+  }
+
+  cleanup() {
+    if (this.particles && this.particles.clear) {
+      this.particles.clear();
     }
   }
 
@@ -1725,6 +1792,7 @@ export default class BattleScene {
           const all = this.relicChoices ? this.relicChoices.slice() : [];
           for (let i = 0; i < all.length; i++) {
             this.pickedRelics.push(all[i]);
+            this.relicStacks[all[i].id] = (this.relicStacks[all[i].id] || 0) + 1;
             all[i].apply(this.mods, this);
           }
           this.relicChoices = null;
@@ -1740,8 +1808,14 @@ export default class BattleScene {
       if (this.uiHitboxes.resumeBtn && pointInRect(x, y, this.uiHitboxes.resumeBtn)) {
         this.paused = false;
       } else if (this.uiHitboxes.restartBtn && pointInRect(x, y, this.uiHitboxes.restartBtn)) {
+        if (this.isEndless && this.lastClearedWave > 0) {
+          this.finalizeEndlessRun();
+        }
         this.onNextLevel(this.level.id, { endless: this.isEndless });
       } else if (this.uiHitboxes.homeBtn && pointInRect(x, y, this.uiHitboxes.homeBtn)) {
+        if (this.isEndless && this.lastClearedWave > 0) {
+          this.finalizeEndlessRun();
+        }
         this.onExitHome();
       }
       return;
@@ -1752,6 +1826,9 @@ export default class BattleScene {
         this.adManager.showRewarded('win_double_coins', () => {
           this.doubleClaimed = true;
           this.databus.addCoins(this.rewardSummary.rewardCoins);
+          if (this.network && this.network.claimDoubleWinReward) {
+            this.network.claimDoubleWinReward(this.databus);
+          }
           this.audio.play('coin', 50);
         });
         return;
@@ -1784,10 +1861,12 @@ export default class BattleScene {
         return;
       }
       if (this.uiHitboxes.restartBtn && pointInRect(x, y, this.uiHitboxes.restartBtn)) {
+        if (this.isEndless) this.finalizeEndlessRun();
         this.onNextLevel(this.level.id, { endless: this.isEndless });
         return;
       }
       if (this.uiHitboxes.homeBtn && pointInRect(x, y, this.uiHitboxes.homeBtn)) {
+        if (this.isEndless) this.finalizeEndlessRun();
         if (this.resultState === 'win') this.adManager.maybeShowInterstitial(this.level.id);
         this.onExitHome();
       }
