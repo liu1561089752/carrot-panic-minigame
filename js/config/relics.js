@@ -7,7 +7,7 @@ export const RELIC_POOL = [
     color: '#FFDBCA',
     accent: '#F97316',
     apply: (mods) => {
-      mods.fireRateMult += 0.2;
+      mods.fireRateMult = Math.min(3.0, mods.fireRateMult + 0.2);
     },
   },
   {
@@ -41,7 +41,7 @@ export const RELIC_POOL = [
     color: '#64F9BC',
     accent: '#059669',
     apply: (mods) => {
-      mods.damageMult += 0.18;
+      mods.damageMult = Math.min(3.5, mods.damageMult + 0.18);
     },
   },
   {
@@ -64,7 +64,7 @@ export const RELIC_POOL = [
     color: '#C4E7FF',
     accent: '#0284C7',
     apply: (mods) => {
-      mods.rangeMult += 0.18;
+      mods.rangeMult = Math.min(2.0, mods.rangeMult + 0.18);
     },
   },
   {
@@ -75,7 +75,7 @@ export const RELIC_POOL = [
     color: '#FEF08A',
     accent: '#CA8A04',
     apply: (mods) => {
-      mods.doubleCoinChance += 0.22;
+      mods.doubleCoinChance = Math.min(0.6, mods.doubleCoinChance + 0.22);
     },
   },
   {
@@ -100,7 +100,7 @@ export const RELIC_POOL = [
     color: '#FEE2E2',
     accent: '#DC2626',
     apply: (mods) => {
-      mods.critChance += 0.18;
+      mods.critChance = Math.min(0.75, mods.critChance + 0.18);
     },
   },
   {
@@ -122,7 +122,7 @@ export const RELIC_POOL = [
     color: '#64F9BC',
     accent: '#059669',
     apply: (mods) => {
-      mods.costDiscount *= 0.85;
+      mods.costDiscount = Math.max(0.5, mods.costDiscount * 0.85);
     },
   },
   {
@@ -133,7 +133,7 @@ export const RELIC_POOL = [
     color: '#C4E7FF',
     accent: '#0284C7',
     apply: (mods, battle) => {
-      mods.skillCooldownMult *= 0.75;
+      mods.skillCooldownMult = Math.max(0.4, mods.skillCooldownMult * 0.75);
       if (battle && battle.triggerFreezeAll) {
         battle.triggerFreezeAll(3.0, true);
       }

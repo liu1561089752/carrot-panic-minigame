@@ -234,6 +234,15 @@ export default class Tower {
     this.pulse = Math.random() * 6;
   }
 
+  getRange(mods) {
+    const lv = this.cfg.levels[this.level - 1];
+    const m = mods || {};
+    const techLv = (m.towerTech && m.towerTech[this.type]) || 1;
+    const techRangeBonus = techLv >= 5 ? 0.2 : 0;
+    const rangeMult = (m.rangeMult || 1) + (this.type === 'sun' ? (m.auraRangeBonus || 0) : 0);
+    return lv.range * rangeMult + techRangeBonus;
+  }
+
   getStats(mods) {
     const lv = this.cfg.levels[this.level - 1];
     const m = mods || {};
@@ -290,14 +299,14 @@ export default class Tower {
     if (this.cooldown > 0) this.cooldown -= dt;
     if (this.cooldown > 0) return;
 
-    const stats = this.getStats(mods);
+    const range = this.getRange(mods);
     let target = null;
     let targetType = null;
 
     // 1. Check manual focus target first if within range
     if (focusTarget && focusTarget.alive) {
       const dist = Math.hypot(focusTarget.col - this.col, focusTarget.row - this.row);
-      if (dist <= stats.range) {
+      if (dist <= range) {
         target = focusTarget;
         targetType = focusTarget.waypoints ? 'enemy' : 'obstacle';
       }
@@ -310,7 +319,7 @@ export default class Tower {
         const e = enemies[i];
         if (!e.alive) continue;
         const dist = Math.hypot(e.col - this.col, e.row - this.row);
-        if (dist <= stats.range && e.progress > bestProgress) {
+        if (dist <= range && e.progress > bestProgress) {
           bestProgress = e.progress;
           target = e;
           targetType = 'enemy';
@@ -325,7 +334,7 @@ export default class Tower {
         const obs = obstacles[i];
         if (!obs.alive) continue;
         const dist = Math.hypot(obs.col - this.col, obs.row - this.row);
-        if (dist <= stats.range && dist < bestDist) {
+        if (dist <= range && dist < bestDist) {
           bestDist = dist;
           target = obs;
           targetType = 'obstacle';
@@ -335,6 +344,7 @@ export default class Tower {
 
     if (!target) return;
 
+    const stats = this.getStats(mods);
     this.angle = Math.atan2(target.row - this.row, target.col - this.col);
     this.cooldown = 1 / stats.fireRate;
     this.recoil = 1;

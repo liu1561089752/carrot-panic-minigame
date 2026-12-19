@@ -1,9 +1,17 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 const DATA_FILE = path.join(__dirname, 'data.json');
+const TOKEN_SECRET = process.env.TOKEN_SECRET || crypto.randomBytes(24).toString('hex');
+const MAX_USERS = 10000;
+const RATE_LIMIT_WINDOW_MS = 60000;
+const RATE_LIMIT_MAX_REQ = 90;
+
+const ipBuckets = new Map();
+const activeRunTokens = new Map();
 
 function loadData() {
   try {
@@ -15,10 +23,10 @@ function loadData() {
   }
   return {
     users: {
-      seed_1: { openId: 'seed_1', nickname: '萝卜护卫队长', skin: 'rich', stars: 68, goldenCarrots: 21, endlessBest: 32, score: 49000, updatedAt: Date.now() },
-      seed_2: { openId: 'seed_2', nickname: '摸鱼达人阿波', skin: 'cool', stars: 54, goldenCarrots: 16, endlessBest: 24, score: 37800, updatedAt: Date.now() },
-      seed_3: { openId: 'seed_3', nickname: '宇航小脆波', skin: 'astronaut', stars: 39, goldenCarrots: 11, endlessBest: 17, score: 26800, updatedAt: Date.now() },
-      seed_4: { openId: 'seed_4', nickname: '太阳花拆迁办', skin: 'classic', stars: 21, goldenCarrots: 6, endlessBest: 12, score: 15900, updatedAt: Date.now() },
+      seed_1: { openId: 'seed_1', nickname: '萝卜队长(示例)', skin: 'rich', stars: 68, goldenCarrots: 21, endlessBest: 32, score: 49000, isSeed: true, updatedAt: Date.now() },
+      seed_2: { openId: 'seed_2', nickname: '摸鱼阿波(示例)', skin: 'cool', stars: 54, goldenCarrots: 16, endlessBest: 24, score: 37800, isSeed: true, updatedAt: Date.now() },
+      seed_3: { openId: 'seed_3', nickname: '宇航脆波(示例)', skin: 'astronaut', stars: 39, goldenCarrots: 11, endlessBest: 17, score: 26800, isSeed: true, updatedAt: Date.now() },
+      seed_4: { openId: 'seed_4', nickname: '拆迁办(示例)', skin: 'classic', stars: 21, goldenCarrots: 6, endlessBest: 12, score: 15900, isSeed: true, updatedAt: Date.now() },
     },
     adEvents: [],
   };
@@ -49,6 +57,36 @@ function clampInt(val, min, max) {
   const n = Math.floor(Number(val));
   if (!Number.isFinite(n)) return min;
   return Math.max(min, Math.min(max, n));
+}
+
+function signToken(openId) {
+  const exp = Date.now() + 7 * 86400 * 1000;
+  const payload = `${openId}.${exp}`;
+  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(payload).digest('hex').slice(0, 24);
+  return `${payload}.${sig}`;
+}
+
+function verifyToken(token, openId) {
+  if (typeof token !== 'string' || !openId) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  const [tokId, expStr, sig] = parts;
+  if (tokId !== openId) return false;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || Date.now() > exp) return false;
+  const expected = crypto.createHmac('sha256', TOKEN_SECRET).update(`${tokId}.${expStr}`).digest('hex').slice(0, 24);
+  return sig === expected;
+}
+
+function checkRateLimit(ip) {
+  const now = Date.now();
+  const rec = ipBuckets.get(ip);
+  if (!rec || now - rec.start > RATE_LIMIT_WINDOW_MS) {
+    ipBuckets.set(ip, { start: now, count: 1 });
+    return true;
+  }
+  rec.count += 1;
+  return rec.count <= RATE_LIMIT_MAX_REQ;
 }
 
 function sendJson(res, status, payload) {
@@ -95,9 +133,22 @@ function getTodayStr() {
   return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
 }
 
+function getWeekKey() {
+  const d = new Date();
+  const first = new Date(d.getFullYear(), 0, 1);
+  const week = Math.ceil((((d - first) / 86400000) + first.getDay() + 1) / 7);
+  return `${d.getFullYear()}-W${week}`;
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     sendJson(res, 204, {});
+    return;
+  }
+
+  const clientIp = (req.socket && req.socket.remoteAddress) || 'unknown';
+  if (!checkRateLimit(clientIp)) {
+    sendJson(res, 429, { ok: false, error: 'rate limit exceeded' });
     return;
   }
 
@@ -105,12 +156,13 @@ const server = http.createServer(async (req, res) => {
   const pathname = urlObj.pathname;
 
   if (req.method === 'GET' && pathname === '/api/config') {
+    const week = getWeekKey();
     sendJson(res, 200, {
       ok: true,
       serverTime: Date.now(),
-      seasonName: 'S2 深海摸鱼季',
+      seasonName: `${week} 摸鱼周赛`,
       notice: '24关全4章已上线！周赛无尽冲榜火热开启~',
-      weeklyBuff: { id: 'endless_overclock', title: '本周词缀: 全塔攻速+15% / 开局+80G', fireRateMult: 1.15, bonusGold: 80 },
+      weeklyBuff: { id: `week_${week}`, title: '本周词缀: 全塔攻速+15% / 开局+80G', fireRateMult: 1.15, bonusGold: 80 },
       adPolicy: {
         interstitialCooldownSec: 120,
         minLevelForInterstitial: 2,
@@ -127,10 +179,14 @@ const server = http.createServer(async (req, res) => {
     const openId = String(body.openId || body.deviceId || `guest_${Date.now()}`).trim().slice(0, 64);
     const nickname = String(body.nickname || '小萝卜玩家').trim().slice(0, 20) || '小萝卜玩家';
     if (!db.users[openId]) {
+      if (Object.keys(db.users).length >= MAX_USERS) {
+        sendJson(res, 429, { ok: false, error: 'user capacity reached' });
+        return;
+      }
       db.users[openId] = {
         openId,
         nickname,
-        skin: String(body.skin || 'classic').slice(0, 24),
+        skin: 'classic',
         stars: 0,
         goldenCarrots: 0,
         endlessBest: 0,
@@ -144,31 +200,53 @@ const server = http.createServer(async (req, res) => {
       db.users[openId].nickname = nickname;
       scheduleSave();
     }
-    sendJson(res, 200, { ok: true, user: db.users[openId] });
+    const token = signToken(openId);
+    sendJson(res, 200, { ok: true, token, user: db.users[openId] });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/endless/start') {
+    const body = await readBody(req);
+    const openId = String(body.openId || '').trim().slice(0, 64);
+    if (!verifyToken(body.token, openId)) {
+      sendJson(res, 401, { ok: false, error: 'invalid session token' });
+      return;
+    }
+    const runToken = crypto.randomBytes(16).toString('hex');
+    activeRunTokens.set(runToken, { openId, createdAt: Date.now() });
+    if (activeRunTokens.size > 5000) {
+      const oldest = activeRunTokens.keys().next().value;
+      activeRunTokens.delete(oldest);
+    }
+    sendJson(res, 200, { ok: true, runToken });
     return;
   }
 
   if (req.method === 'POST' && pathname === '/api/sync') {
     const body = await readBody(req);
     const openId = String(body.openId || '').trim().slice(0, 64);
-    if (!openId) {
-      sendJson(res, 400, { ok: false, error: 'missing openId' });
+    if (!openId || !db.users[openId] || !verifyToken(body.token, openId)) {
+      sendJson(res, 401, { ok: false, error: 'unauthorized sync' });
       return;
     }
-    const prev = db.users[openId] || {
-      openId,
-      nickname: '小萝卜玩家',
-      skin: 'classic',
-      stars: 0,
-      goldenCarrots: 0,
-      endlessBest: 0,
-      score: 0,
-      lastCheckinDate: '',
-      checkinStreak: 0,
-    };
-    const stars = Math.max(prev.stars || 0, clampInt(body.stars, 0, 72));
-    const goldenCarrots = Math.max(prev.goldenCarrots || 0, clampInt(body.goldenCarrots, 0, 24));
-    const endlessBest = Math.max(prev.endlessBest || 0, clampInt(body.endlessBest, 0, 500));
+    const prev = db.users[openId];
+    const reqStars = clampInt(body.stars, 0, 72);
+    const maxStepStars = Math.min(72, (prev.stars || 0) + 18);
+    const stars = Math.max(prev.stars || 0, Math.min(reqStars, maxStepStars));
+    const reqGolden = clampInt(body.goldenCarrots, 0, 24);
+    const goldenCarrots = Math.max(prev.goldenCarrots || 0, Math.min(reqGolden, Math.floor(stars / 3)));
+
+    let endlessBest = prev.endlessBest || 0;
+    const reqEndless = clampInt(body.endlessBest, 0, 500);
+    if (reqEndless > endlessBest) {
+      const runInfo = body.endlessRunToken ? activeRunTokens.get(body.endlessRunToken) : null;
+      if (runInfo && runInfo.openId === openId) {
+        const cappedStep = Math.min(reqEndless, endlessBest + 60);
+        endlessBest = cappedStep;
+        activeRunTokens.delete(body.endlessRunToken);
+      }
+    }
+
     const score = Math.max(
       prev.score || 0,
       stars * 300 + goldenCarrots * 600 + endlessBest * 500
@@ -178,7 +256,7 @@ const server = http.createServer(async (req, res) => {
       const allowedT = ['bottle', 'sun', 'lemon', 'windmill', 'tesla', 'rocket'];
       for (let i = 0; i < allowedT.length; i++) {
         const k = allowedT[i];
-        safeTech[k] = Math.max(safeTech[k] || 1, clampInt(body.towerTech[k], 1, 5));
+        safeTech[k] = Math.max(safeTech[k] || 1, clampInt(body.towerTech[k], 1, 8));
       }
     }
     const allowedSkins = ['classic', 'cool', 'astronaut', 'rich'];
@@ -211,22 +289,12 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && pathname === '/api/checkin') {
     const body = await readBody(req);
     const openId = String(body.openId || '').trim().slice(0, 64);
-    if (!openId) {
-      sendJson(res, 400, { ok: false, error: 'missing openId' });
+    if (!openId || !db.users[openId] || !verifyToken(body.token, openId)) {
+      sendJson(res, 401, { ok: false, error: 'unauthorized checkin' });
       return;
     }
     const today = getTodayStr();
-    const user = db.users[openId] || {
-      openId,
-      nickname: '小萝卜玩家',
-      skin: 'classic',
-      stars: 0,
-      goldenCarrots: 0,
-      endlessBest: 0,
-      score: 0,
-      lastCheckinDate: '',
-      checkinStreak: 0,
-    };
+    const user = db.users[openId];
     if (user.lastCheckinDate === today) {
       sendJson(res, 200, { ok: false, alreadyClaimed: true, coins: 0, user });
       return;
@@ -262,8 +330,13 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && pathname === '/api/ad-event') {
     const body = await readBody(req);
+    const openId = String(body.openId || '').slice(0, 64);
+    if (!openId || !db.users[openId]) {
+      sendJson(res, 400, { ok: false, error: 'unknown user' });
+      return;
+    }
     db.adEvents.push({
-      openId: String(body.openId || '').slice(0, 64),
+      openId,
       placement: String(body.placement || '').slice(0, 48),
       outcome: String(body.outcome || '').slice(0, 24),
       ts: Date.now(),

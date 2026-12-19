@@ -23,7 +23,6 @@
 
 ```
 ├── audio/                  # 音效与 BGM 资源
-├── images/                 # 原初始化工程图片资源
 ├── js/
 │   ├── config/             # 主题、24关关卡、炮塔、怪物、秘宝、皮肤、成就与广告配置
 │   ├── core/               # 存档 DataBus、广告 AdManager、音效 AudioManager、网络 NetworkClient

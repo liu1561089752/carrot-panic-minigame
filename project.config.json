@@ -25,9 +25,9 @@
     "useCompilerPlugins": false
   },
   "compileType": "game",
-  "libVersion": "latest",
+  "libVersion": "3.18.2",
   "appid": "wx5faf2196aad59495",
-  "projectname": "quickstart",
+  "projectname": "carrot-panic",
   "condition": {
     "search": {
       "current": -1,

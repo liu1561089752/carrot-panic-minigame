@@ -6,6 +6,7 @@ export default class AudioManager {
     instance = this;
 
     this.muted = false;
+    this.bgmStarted = false;
     this.lastPlay = {};
     this.bgm = null;
     this.sfx = {};
@@ -41,13 +42,14 @@ export default class AudioManager {
     }
   }
 
-  setMuted(muted) {
+  setMuted(muted, skipPlay) {
     this.muted = Boolean(muted);
     try {
       if (this.bgm) {
         if (this.muted) {
           this.bgm.pause();
-        } else {
+        } else if (!skipPlay) {
+          this.bgmStarted = true;
           this.bgm.play();
         }
       }
@@ -57,7 +59,25 @@ export default class AudioManager {
   }
 
   startBgm() {
+    this.bgmStarted = true;
     if (this.muted || !this.bgm) return;
+    try {
+      this.bgm.play();
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  pauseBgm() {
+    try {
+      if (this.bgm) this.bgm.pause();
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  resumeBgm() {
+    if (this.muted || !this.bgmStarted || !this.bgm) return;
     try {
       this.bgm.play();
     } catch (e) {

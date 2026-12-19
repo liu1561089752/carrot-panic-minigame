@@ -14,9 +14,9 @@ export default class Main {
   constructor() {
     this.databus = new DataBus();
     this.network = new NetworkClient();
-    this.adManager = new AdManager(this.databus, this.network);
     this.audio = new AudioManager();
-    this.audio.setMuted(this.databus.save.muted);
+    this.audio.setMuted(this.databus.save.muted, true);
+    this.adManager = new AdManager(this.databus, this.network, this.audio);
 
     this.scene = null;
     this.lastTime = Date.now();
@@ -25,8 +25,8 @@ export default class Main {
     this.network.initSession(this.databus);
     this.showHome();
     this.bindInput();
+    this.bindLifecycle();
     this.loop();
-    GameGlobal.__gameMain = this;
   }
 
   showHome() {
@@ -74,6 +74,13 @@ export default class Main {
     if (wx.onShareAppMessage) {
       wx.onShareAppMessage(() => ({
         title: '萝卜别慌！24关摸鱼塔防+波间秘宝太上头了，快来帮我守萝卜！',
+        query: 'from=share',
+      }));
+    }
+    if (wx.onShareTimeline) {
+      wx.onShareTimeline(() => ({
+        title: '萝卜别慌！单手就能玩的24关脑洞塔防',
+        query: 'from=timeline',
       }));
     }
     wx.onTouchStart((e) => {
@@ -87,6 +94,45 @@ export default class Main {
         this.scene.handleTap(tx, ty);
       }
     });
+  }
+
+  bindLifecycle() {
+    if (wx.onHide) {
+      wx.onHide(() => {
+        if (this.audio) this.audio.pauseBgm();
+        if (this.scene && this.scene instanceof BattleScene && !this.scene.resultState) {
+          this.scene.paused = true;
+        }
+      });
+    }
+    if (wx.onShow) {
+      wx.onShow(() => {
+        this.lastTime = Date.now();
+        if (this.audio && (!this.adManager || !this.adManager.isShowingAd)) {
+          this.audio.resumeBgm();
+        }
+        if (this.adManager && this.adManager.onForeground) {
+          this.adManager.onForeground();
+        }
+      });
+    }
+    if (wx.onAudioInterruptionBegin) {
+      wx.onAudioInterruptionBegin(() => {
+        if (this.audio) this.audio.pauseBgm();
+      });
+    }
+    if (wx.onAudioInterruptionEnd) {
+      wx.onAudioInterruptionEnd(() => {
+        if (this.audio && (!this.adManager || !this.adManager.isShowingAd)) {
+          this.audio.resumeBgm();
+        }
+      });
+    }
+    if (wx.onError) {
+      wx.onError((err) => {
+        console.error('[CarrotTD Runtime Error]', err);
+      });
+    }
   }
 
   loop() {

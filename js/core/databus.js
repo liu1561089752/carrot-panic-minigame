@@ -1,6 +1,8 @@
 import { LEVEL_CONFIGS } from '../config/levels';
 
 const SAVE_KEY = 'carrot_td_save_v1';
+const SAVE_VERSION = 2;
+const MAX_TOWER_TECH = 8;
 
 let instance = null;
 
@@ -23,6 +25,7 @@ export default class DataBus {
   getDefaultSave() {
     const randId = `wx_local_${Math.random().toString(36).slice(2, 10)}`;
     return {
+      version: SAVE_VERSION,
       openId: randId,
       nickname: '护苗小波波',
       coins: 320,
@@ -33,7 +36,6 @@ export default class DataBus {
       lastCheckinDate: '',
       checkinStreak: 0,
       totalAdsWatched: 0,
-      lastShareDate: '',
       claimedAchievements: [],
       stats: { obstacles: 0, mysteryBoxes: 0, totalWins: 0 },
       towerTech: { bottle: 1, sun: 1, lemon: 1, windmill: 1, tesla: 1, rocket: 1 },
@@ -46,7 +48,8 @@ export default class DataBus {
       const raw = wx.getStorageSync(SAVE_KEY);
       if (raw && typeof raw === 'object') {
         const def = this.getDefaultSave();
-        return {
+        const migrated = {
+          version: SAVE_VERSION,
           openId: raw.openId || def.openId,
           nickname: raw.nickname || def.nickname,
           coins: typeof raw.coins === 'number' ? raw.coins : def.coins,
@@ -57,7 +60,6 @@ export default class DataBus {
           lastCheckinDate: raw.lastCheckinDate || '',
           checkinStreak: typeof raw.checkinStreak === 'number' ? raw.checkinStreak : 0,
           totalAdsWatched: typeof raw.totalAdsWatched === 'number' ? raw.totalAdsWatched : 0,
-          lastShareDate: raw.lastShareDate || '',
           claimedAchievements: Array.isArray(raw.claimedAchievements) ? raw.claimedAchievements : [],
           stats: Object.assign({ obstacles: 0, mysteryBoxes: 0, totalWins: 0 }, raw.stats || {}),
           towerTech: Object.assign(
@@ -66,6 +68,7 @@ export default class DataBus {
           ),
           levelStats: raw.levelStats || {},
         };
+        return migrated;
       }
     } catch (e) {
       // ignore storage errors
@@ -106,7 +109,7 @@ export default class DataBus {
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         const sv = Number(user.towerTech[k]) || 1;
-        this.save.towerTech[k] = Math.max(this.save.towerTech[k] || 1, Math.min(5, sv));
+        this.save.towerTech[k] = Math.max(this.save.towerTech[k] || 1, Math.min(MAX_TOWER_TECH, sv));
       }
     }
     if (Array.isArray(user.unlockedSkins)) {
@@ -210,18 +213,6 @@ export default class DataBus {
     return true;
   }
 
-  canShareRewardToday() {
-    return this.save.lastShareDate !== todayStr();
-  }
-
-  claimShareReward() {
-    if (!this.canShareRewardToday()) return 0;
-    this.save.lastShareDate = todayStr();
-    this.save.coins += 50;
-    this.persist();
-    return 50;
-  }
-
   getActiveBattleSkinId() {
     return this.trialSkinId || this.save.equippedSkin;
   }
@@ -266,15 +257,20 @@ export default class DataBus {
     return (this.save.towerTech && this.save.towerTech[towerId]) || 1;
   }
 
+  getMaxTowerTechLevel() {
+    return MAX_TOWER_TECH;
+  }
+
   getTowerTechCost(towerId) {
     const lv = this.getTowerTechLevel(towerId);
-    if (lv >= 5) return 0;
-    return lv * 120;
+    if (lv >= MAX_TOWER_TECH) return 0;
+    if (lv <= 4) return lv * 120;
+    return 600 + (lv - 5) * 250;
   }
 
   upgradeTowerTech(towerId) {
     const lv = this.getTowerTechLevel(towerId);
-    if (lv >= 5) return false;
+    if (lv >= MAX_TOWER_TECH) return false;
     const cost = this.getTowerTechCost(towerId);
     if (this.save.coins < cost) return false;
     this.save.coins -= cost;

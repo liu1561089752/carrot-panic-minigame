@@ -560,7 +560,7 @@ export default class HomeScene {
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.fillText(
-      this.network && this.network.online ? '实时服已连接' : '离线本地榜模式',
+      this.network && this.network.online ? '实时服已连接' : '离线示例榜单 (未连实时服)',
       mx + 16,
       my + 39
     );
@@ -831,11 +831,12 @@ export default class HomeScene {
 
         const upBtn = { x: mx + mw - 98, y: ry + 26, w: 72, h: 36, towerId: cfg.id };
         this.hitboxes.techUpgrades.push(upBtn);
-        const canAfford = techLv < 5 && this.databus.save.coins >= techCost;
+        const maxTech = this.databus.getMaxTowerTechLevel ? this.databus.getMaxTowerTechLevel() : 8;
+        const canAfford = techLv < maxTech && this.databus.save.coins >= techCost;
         drawJellyButton(ctx, upBtn.x, upBtn.y, upBtn.w, upBtn.h, {
-          fill: techLv >= 5 ? '#CBD5E1' : (canAfford ? PALETTE.MINT : '#FCA5A5'),
-          icon: techLv < 5 ? drawCoinIcon : null,
-          label: techLv >= 5 ? '满级' : `${techCost}`,
+          fill: techLv >= maxTech ? '#CBD5E1' : (canAfford ? PALETTE.MINT : '#FCA5A5'),
+          icon: techLv < maxTech ? drawCoinIcon : null,
+          label: techLv >= maxTech ? '满级' : `${techCost}`,
           textColor: PALETTE.INK,
           textStrokeWidth: 0,
           fontSize: 12,

@@ -163,9 +163,15 @@ export default class BattleScene {
     this.doubleClaimed = false;
     this.allObstaclesBonusGiven = false;
     this.endlessCoinsAwarded = 0;
+    this.endlessRunToken = '';
     this.rewardSummary = null;
     this.uiHitboxes = {};
 
+    if (this.isEndless && this.network && this.network.startEndlessRun) {
+      this.network.startEndlessRun(this.databus).then((tok) => {
+        this.endlessRunToken = tok || '';
+      });
+    }
     this.particles.showBanner(this.isEndless ? '摸鱼周赛 · 无尽冲榜' : `${this.level.name}`, 1.8);
   }
 
@@ -210,7 +216,13 @@ export default class BattleScene {
   }
 
   update(dtRaw) {
-    if (this.resultState || this.paused || this.relicChoices || this.skillRescueSkill) {
+    if (
+      this.resultState ||
+      this.paused ||
+      this.relicChoices ||
+      this.skillRescueSkill ||
+      (this.adManager && this.adManager.isShowingAd)
+    ) {
       this.carrot.update(dtRaw * 0.5);
       return;
     }
@@ -700,8 +712,25 @@ export default class BattleScene {
   }
 
   openRelicChoice() {
-    const shuffled = RELIC_POOL.slice().sort(() => Math.random() - 0.5);
-    this.relicChoices = shuffled.slice(0, 3);
+    const eligible = RELIC_POOL.filter((r) => {
+      if (r.id === 'crit_art' && this.mods.critChance >= 0.75) return false;
+      if (r.id === 'double_coin' && this.mods.doubleCoinChance >= 0.6) return false;
+      if (r.id === 'discount' && this.mods.costDiscount <= 0.5) return false;
+      if (r.id === 'ammo' && this.mods.damageMult >= 3.5) return false;
+      if (r.id === 'coffee' && this.mods.fireRateMult >= 3.0) return false;
+      if (r.id === 'scope' && this.mods.rangeMult >= 2.0) return false;
+      if (r.id === 'cold_wave' && this.mods.skillCooldownMult <= 0.4) return false;
+      return true;
+    });
+    const pool = (eligible.length >= 3 ? eligible : RELIC_POOL).slice();
+    // Fisher-Yates unbiased shuffle
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = pool[i];
+      pool[i] = pool[j];
+      pool[j] = tmp;
+    }
+    this.relicChoices = pool.slice(0, 3);
     this.selectedEmptyCell = null;
     this.selectedTower = null;
   }
@@ -790,8 +819,11 @@ export default class BattleScene {
     const goldenCarrot = this.carrot.hp >= this.carrot.maxHp;
     const allClear = obsLeft === 0;
     const stars = goldenCarrot ? 3 : (this.carrot.hp >= 5 ? 2 : 1);
-    const rewardCoins = 120 + stars * 40 + (allClear ? 60 : 0);
-    this.rewardSummary = { stars, goldenCarrot, allClear, rewardCoins };
+    const prevStat = this.databus.save.levelStats[String(this.level.id)];
+    const alreadyCleared = Boolean(prevStat && prevStat.cleared);
+    const baseCoins = 120 + stars * 40 + (allClear ? 60 : 0);
+    const rewardCoins = alreadyCleared ? Math.round(baseCoins * 0.5) : baseCoins;
+    this.rewardSummary = { stars, goldenCarrot, allClear, rewardCoins, alreadyCleared };
     this.databus.recordLevelWin(this.level.id, stars, goldenCarrot, allClear, rewardCoins);
     if (this.network) this.network.syncProgress(this.databus);
   }
@@ -809,7 +841,7 @@ export default class BattleScene {
         this.endlessCoinsAwarded += deltaCoins;
       }
       this.rewardSummary = { endlessWaves: clearedWaves, rewardCoins: totalEarned };
-      if (this.network) this.network.syncProgress(this.databus, clearedWaves * 120);
+      if (this.network) this.network.syncProgress(this.databus, { endlessRunToken: this.endlessRunToken });
     }
   }
 
@@ -933,7 +965,7 @@ export default class BattleScene {
     ctx.fillStyle = PALETTE.INK;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(`${boss.cfg.name} (${boss.hp}/${boss.maxHp})`, barX, by + 10);
+    ctx.fillText(`${boss.cfg.name} (${Math.ceil(boss.hp)}/${Math.ceil(boss.maxHp)})`, barX, by + 10);
     ctx.restore();
   }
 
@@ -1120,9 +1152,9 @@ export default class BattleScene {
     const fCanFreeAd = hasAd && this.freezeCd <= 0 && this.gold < 70;
     drawJellyButton(ctx, fRect.x, fRect.y, fRect.w, fRect.h, {
       fill: this.freezeCd > 0 ? '#CBD5E1' : '#7DD3FC',
-      icon: drawSnowflakeIcon,
-      label: this.freezeCd > 0 ? `${Math.ceil(this.freezeCd)}s` : (fCanFreeAd ? '急冻 免费' : '急冻 70'),
-      fontSize: 12,
+      icon: fCanFreeAd ? drawTvAdIcon : drawSnowflakeIcon,
+      label: this.freezeCd > 0 ? `${Math.ceil(this.freezeCd)}s` : (fCanFreeAd ? '急冻·广告' : '急冻 70'),
+      fontSize: 11,
       textColor: (this.freezeCd > 0 || (!fReady && !fCanFreeAd)) ? '#64748B' : PALETTE.INK,
       textStrokeWidth: 0,
       disabled: !fReady && !fCanFreeAd,
@@ -1136,9 +1168,9 @@ export default class BattleScene {
     const nCanFreeAd = hasAd && this.nukeCd <= 0 && this.gold < 110;
     drawJellyButton(ctx, nRect.x, nRect.y, nRect.w, nRect.h, {
       fill: this.nukeCd > 0 ? '#CBD5E1' : PALETTE.ORANGE_LIGHT,
-      icon: drawBombIcon,
-      label: this.nukeCd > 0 ? `${Math.ceil(this.nukeCd)}s` : (nCanFreeAd ? '核弹 免费' : '核弹 110'),
-      fontSize: 12,
+      icon: nCanFreeAd ? drawTvAdIcon : drawBombIcon,
+      label: this.nukeCd > 0 ? `${Math.ceil(this.nukeCd)}s` : (nCanFreeAd ? '核弹·广告' : '核弹 110'),
+      fontSize: 11,
       textColor: (this.nukeCd > 0 || (!nReady && !nCanFreeAd)) ? '#64748B' : PALETTE.WHITE,
       textStrokeWidth: (this.nukeCd > 0 || (!nReady && !nCanFreeAd)) ? 0 : 2.5,
       disabled: !nReady && !nCanFreeAd,
@@ -1546,10 +1578,9 @@ export default class BattleScene {
       const shareY = showDbl ? my + 310 : my + 258;
       const shareBtn = { x: mx + 22, y: shareY, w: mw - 44, h: 34 };
       this.uiHitboxes.shareBtn = shareBtn;
-      const canShareCoins = this.databus.canShareRewardToday && this.databus.canShareRewardToday();
       drawJellyButton(ctx, shareBtn.x, shareBtn.y, shareBtn.w, shareBtn.h, {
         fill: PALETTE.YELLOW_SOFT,
-        label: canShareCoins ? '炫耀战绩 (每日首次+50币)' : '炫耀战绩给好友',
+        label: '炫耀战绩给好友',
         textColor: PALETTE.INK,
         textStrokeWidth: 0,
         fontSize: 12,
@@ -1740,12 +1771,10 @@ export default class BattleScene {
         if (typeof wx !== 'undefined' && wx.shareAppMessage) {
           wx.shareAppMessage({
             title: `我在《萝卜别慌！》拿下第${this.level.chapterIndex + 1}-${this.level.levelInChapter}关${this.rewardSummary.goldenCarrot ? '金萝卜' : '胜利'}，快来挑战！`,
+            query: `from=win_share&level=${this.level.id}`,
           });
         }
-        if (this.databus.claimShareReward) {
-          const bonus = this.databus.claimShareReward();
-          if (bonus > 0) this.audio.play('coin', 60);
-        }
+        this.audio.play('pop', 60);
         return;
       }
       if (this.uiHitboxes.nextBtn && pointInRect(x, y, this.uiHitboxes.nextBtn)) {
