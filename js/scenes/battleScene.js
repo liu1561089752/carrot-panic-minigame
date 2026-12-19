@@ -1,0 +1,1908 @@
+import { SCREEN_WIDTH, SCREEN_HEIGHT, HUD_TOP, SAFE_BOTTOM } from '../render';
+import { PALETTE, CHAPTER_THEMES, FONT_FAMILY } from '../config/theme';
+import { LEVEL_CONFIGS } from '../config/levels';
+import { TOWER_CONFIGS, TOWER_LIST } from '../config/towers';
+import { ENEMY_CONFIGS } from '../config/enemies';
+import { RELIC_POOL } from '../config/relics';
+import {
+  roundRectPath,
+  drawCartoonCard,
+  drawJellyButton,
+  drawResourcePill,
+  drawCoinIcon,
+  drawHeartIcon,
+  drawOutlinedText,
+  drawRibbonHeader,
+  drawStarIcon,
+  drawMiniCarrotIcon,
+  pointInRect,
+} from '../ui/kit';
+import {
+  drawPauseIcon,
+  drawSnowflakeIcon,
+  drawBombIcon,
+  drawBoltIcon,
+  drawRelicIcon,
+  drawPlayIcon,
+  drawRefreshIcon,
+  drawHomeIcon,
+  drawTvAdIcon,
+  drawCrownIcon,
+} from '../ui/icons';
+import MapRenderer from '../systems/mapRenderer';
+import ParticleSystem from '../systems/particleSystem';
+import Carrot, { drawCarrotCharacter, getSkinConfig } from '../entities/carrot';
+import Obstacle from '../entities/obstacle';
+import Enemy from '../entities/enemy';
+import Tower, { drawTowerSprite } from '../entities/tower';
+import { Projectile, VisualArc } from '../entities/projectile';
+
+export default class BattleScene {
+  constructor(levelId, databus, network, adManager, audio, onExitHome, onNextLevel, opts) {
+    this.databus = databus;
+    this.network = network;
+    this.adManager = adManager;
+    this.audio = audio;
+    this.onExitHome = onExitHome;
+    this.onNextLevel = onNextLevel;
+    this.isEndless = Boolean(opts && opts.endless);
+
+    const baseId = this.isEndless ? LEVEL_CONFIGS.length : levelId;
+    this.level = LEVEL_CONFIGS[0];
+    for (let i = 0; i < LEVEL_CONFIGS.length; i++) {
+      if (LEVEL_CONFIGS[i].id === baseId) {
+        this.level = LEVEL_CONFIGS[i];
+        break;
+      }
+    }
+    this.theme = CHAPTER_THEMES[this.level.chapter] || CHAPTER_THEMES.meadow;
+
+    this.topBarY = HUD_TOP;
+    this.topBarH = 38;
+    this.actionBarY = this.topBarY + this.topBarH + 8;
+    this.actionBarH = 34;
+    this.dockH = 74;
+    this.dockY = SCREEN_HEIGHT - SAFE_BOTTOM - this.dockH - 6;
+
+    const availW = SCREEN_WIDTH - 20;
+    const availH = this.dockY - (this.actionBarY + this.actionBarH + 10);
+    this.cellSize = Math.floor(Math.min(availW / this.level.cols, availH / this.level.rows));
+    const boardW = this.cellSize * this.level.cols;
+    const boardH = this.cellSize * this.level.rows;
+    this.boardRect = {
+      x: Math.round((SCREEN_WIDTH - boardW) / 2),
+      y: Math.round(this.actionBarY + this.actionBarH + 6 + (availH - boardH) / 2),
+      w: boardW,
+      h: boardH,
+    };
+
+    this.mapRenderer = new MapRenderer(this.level, this.boardRect, this.cellSize);
+    this.particles = new ParticleSystem();
+
+    const activeSkinId = this.databus.getActiveBattleSkinId ? this.databus.getActiveBattleSkinId() : this.databus.save.equippedSkin;
+    const skin = getSkinConfig(activeSkinId);
+    this.databus.trialSkinId = null;
+    this.skin = skin;
+
+    const endlessBuff = (this.isEndless && this.network && this.network.weeklyBuff) ? this.network.weeklyBuff : null;
+    this.gold = (this.isEndless ? 720 : this.level.startGold) + (skin.bonusGold || 0) + (endlessBuff && endlessBuff.bonusGold ? endlessBuff.bonusGold : 0);
+    this.speedMult = 1;
+    this.paused = false;
+    this.time = 0;
+    this.shakeTimer = 0;
+
+    this.mods = {
+      damageMult: 1,
+      fireRateMult: endlessBuff && endlessBuff.fireRateMult ? endlessBuff.fireRateMult : 1,
+      rangeMult: 1 + (skin.rangeBonus || 0),
+      obstacleDmgMult: 1,
+      obstacleBonusGold: 0,
+      slowVulnBonus: 0,
+      extraChains: 0,
+      auraRangeBonus: 0,
+      doubleCoinChance: 0,
+      critChance: 0,
+      heavyTowerBonus: 0,
+      costDiscount: 1,
+      skillCooldownMult: 1,
+      rageActive: false,
+      towerTech: this.databus.save.towerTech,
+    };
+    this.pickedRelics = [];
+
+    const endWp = this.level.waypoints[this.level.waypoints.length - 1];
+    this.carrot = new Carrot(endWp[0], endWp[1], this.level.carrotHp, skin.id);
+
+    this.obstacles = [];
+    for (let i = 0; i < this.level.obstacles.length; i++) {
+      const obs = new Obstacle(this.level.obstacles[i]);
+      const p = this.gridToPx(obs.col, obs.row);
+      obs.px = p.x;
+      obs.py = p.y;
+      this.obstacles.push(obs);
+    }
+
+    if (this.databus.pendingStartSupply) {
+      this.databus.pendingStartSupply = false;
+      this.gold += 100;
+      const startPool = RELIC_POOL.filter((r) => r.id !== 'cold_wave');
+      const bonusRelic = startPool[Math.floor(Math.random() * startPool.length)] || RELIC_POOL[0];
+      if (bonusRelic) {
+        this.pickedRelics.push(bonusRelic);
+        bonusRelic.apply(this.mods, this);
+        this.particles.showBanner(`开局补给: +100G & ${bonusRelic.title}!`, 2.0);
+      }
+    } else if (endlessBuff) {
+      this.particles.showBanner(endlessBuff.title, 2.0);
+    }
+
+    this.towers = [];
+    this.enemies = [];
+    this.projectiles = [];
+    this.arcs = [];
+    this.focusTarget = null;
+
+    this.waveIndex = 0;
+    this.waveCooldown = 3.0;
+    this.spawnGroups = [];
+    this.waveRunning = false;
+    this.allWavesDone = false;
+
+    this.freezeCd = 0;
+    this.nukeCd = 0;
+    this.rageCharge = 35;
+    this.rageTimer = 0;
+
+    this.selectedEmptyCell = null;
+    this.selectedTower = null;
+    this.relicChoices = null;
+    this.skillRescueSkill = null; // 'freeze' | 'nuke' when short on gold
+    this.resultState = null; // 'win' | 'lose'
+    this.adUsedThisRun = false;
+    this.airdropUsed = false;
+    this.doubleClaimed = false;
+    this.allObstaclesBonusGiven = false;
+    this.endlessCoinsAwarded = 0;
+    this.rewardSummary = null;
+    this.uiHitboxes = {};
+
+    this.particles.showBanner(this.isEndless ? '摸鱼周赛 · 无尽冲榜' : `${this.level.name}`, 1.8);
+  }
+
+  gridToPx(col, row) {
+    return {
+      x: this.boardRect.x + col * this.cellSize + this.cellSize / 2,
+      y: this.boardRect.y + row * this.cellSize + this.cellSize / 2,
+    };
+  }
+
+  isWifiTile(col, row) {
+    const wifi = this.level.wifiTiles || [];
+    for (let i = 0; i < wifi.length; i++) {
+      if (wifi[i][0] === col && wifi[i][1] === row) return true;
+    }
+    return false;
+  }
+
+  getTowerAt(col, row) {
+    for (let i = 0; i < this.towers.length; i++) {
+      if (this.towers[i].col === col && this.towers[i].row === row) return this.towers[i];
+    }
+    return null;
+  }
+
+  getObstacleAt(col, row) {
+    for (let i = 0; i < this.obstacles.length; i++) {
+      if (this.obstacles[i].alive && this.obstacles[i].col === col && this.obstacles[i].row === row) {
+        return this.obstacles[i];
+      }
+    }
+    return null;
+  }
+
+  getTowerCost(typeId) {
+    const base = TOWER_CONFIGS[typeId].levels[0].cost;
+    return Math.round(base * this.mods.costDiscount);
+  }
+
+  coinTargetPos() {
+    return { x: SCREEN_WIDTH * 0.65, y: this.topBarY + this.topBarH / 2 };
+  }
+
+  update(dtRaw) {
+    if (this.resultState || this.paused || this.relicChoices || this.skillRescueSkill) {
+      this.carrot.update(dtRaw * 0.5);
+      return;
+    }
+
+    const dt = dtRaw * this.speedMult;
+    this.time += dt;
+    if (this.shakeTimer > 0) this.shakeTimer = Math.max(0, this.shakeTimer - dtRaw);
+
+    if (this.freezeCd > 0) this.freezeCd = Math.max(0, this.freezeCd - dt);
+    if (this.nukeCd > 0) this.nukeCd = Math.max(0, this.nukeCd - dt);
+    if (this.rageTimer > 0) {
+      this.rageTimer = Math.max(0, this.rageTimer - dt);
+      this.mods.rageActive = this.rageTimer > 0;
+    }
+
+    this.updateWaves(dt);
+
+    for (let i = 0; i < this.obstacles.length; i++) {
+      this.obstacles[i].update(dt);
+    }
+
+    for (let i = 0; i < this.towers.length; i++) {
+      this.towers[i].update(dt, this.enemies, this.obstacles, this.focusTarget, this.mods, this.handleTowerAttack.bind(this));
+    }
+
+    for (let i = this.projectiles.length - 1; i >= 0; i--) {
+      const p = this.projectiles[i];
+      p.update(dt, this.enemies, this.obstacles, this.cellSize, this.handleProjectileHit.bind(this), this.handleSplashBoom.bind(this));
+      if (!p.alive) this.projectiles.splice(i, 1);
+    }
+
+    for (let i = this.arcs.length - 1; i >= 0; i--) {
+      this.arcs[i].update(dt);
+      if (this.arcs[i].life <= 0) this.arcs.splice(i, 1);
+    }
+
+    let dangerNearCarrot = false;
+    for (let i = this.enemies.length - 1; i >= 0; i--) {
+      const e = this.enemies[i];
+      e.update(dt, this.enemies, {
+        onEnemyKilled: (dead) => this.onEnemyDead(dead),
+        onPortalWarp: (warped) => {
+          const p = this.gridToPx(warped.col, warped.row);
+          warped.x = p.x;
+          warped.y = p.y;
+          this.particles.burst(p.x, p.y, '#A78BFA', 8);
+          this.particles.spawnFloatingText(p.x, p.y - 18, '虫洞瞬移!', '#C4B5FD', 12);
+        },
+      });
+      const px = this.gridToPx(e.col, e.row);
+      e.x = px.x;
+      e.y = px.y;
+
+      if (e.alive && Math.hypot(e.col - this.carrot.col, e.row - this.carrot.row) < 2.2) {
+        dangerNearCarrot = true;
+      }
+
+      if (e.reachedEnd) {
+        const took = this.carrot.takeDamage(e.damage);
+        if (took) {
+          this.shakeTimer = 0.25;
+          this.audio.play('ouch', 150);
+          this.particles.burst(this.carrotPx().x, this.carrotPx().y, '#FB7185', 10);
+        }
+        this.enemies.splice(i, 1);
+        if (this.carrot.hp <= 0) {
+          this.triggerLose();
+          return;
+        }
+      } else if (!e.alive) {
+        this.enemies.splice(i, 1);
+      }
+    }
+
+    this.carrot.update(dt);
+    if (dangerNearCarrot && this.carrot.quipTimer <= 0 && Math.random() < 0.02) {
+      this.carrot.say('快拦住它!');
+    }
+
+    this.particles.update(dt);
+
+    if (!this.isEndless && this.allWavesDone && this.enemies.length === 0 && !this.resultState) {
+      this.triggerWin();
+    }
+  }
+
+  carrotPx() {
+    return this.gridToPx(this.carrot.col, this.carrot.row);
+  }
+
+  buildEndlessWave(waveNum) {
+    const groups = [];
+    const baseCount = 6 + Math.min(12, Math.floor(waveNum * 0.9));
+    const types = ['slime', 'bunny', 'bucket', 'pudding', 'balloon', 'healer', 'crab'];
+    const t1 = types[waveNum % types.length];
+    const t2 = types[(waveNum + 2) % types.length];
+    groups.push({ type: t1, count: Math.ceil(baseCount * 0.6), interval: Math.max(0.42, 0.9 - waveNum * 0.025) });
+    groups.push({ type: t2, count: Math.ceil(baseCount * 0.4), interval: Math.max(0.48, 0.95 - waveNum * 0.02) });
+    if (waveNum % 4 === 0) {
+      const bosses = ['boss_hotpot', 'boss_deadline', 'boss_cyber', 'boss_octopus'];
+      groups.unshift({ type: bosses[(waveNum / 4 - 1) % bosses.length], count: 1, interval: 1.5 });
+    }
+    return groups;
+  }
+
+  updateWaves(dt) {
+    if (!this.isEndless && this.allWavesDone) return;
+
+    if (!this.waveRunning) {
+      if (this.enemies.length === 0) {
+        this.waveCooldown -= dt;
+        if (this.waveCooldown <= 0) {
+          this.startNextWave();
+        }
+      }
+      return;
+    }
+
+    let anyRemaining = false;
+    for (let i = 0; i < this.spawnGroups.length; i++) {
+      const g = this.spawnGroups[i];
+      if (g.remaining <= 0) continue;
+      anyRemaining = true;
+      g.timer -= dt;
+      if (g.timer <= 0) {
+        g.timer = g.interval;
+        g.remaining -= 1;
+        this.spawnEnemy(g.type);
+      }
+    }
+
+    if (!anyRemaining) {
+      this.waveRunning = false;
+      if (this.isEndless) {
+        this.databus.recordEndlessWave(this.waveIndex);
+      }
+      if (!this.isEndless && this.waveIndex >= this.level.waves.length) {
+        this.allWavesDone = true;
+      } else {
+        if (this.skin.waveGold > 0) {
+          this.gold += this.skin.waveGold;
+          const cp = this.carrotPx();
+          this.particles.spawnFloatingText(cp.x, cp.y - 34, `+${this.skin.waveGold}财神金`, PALETTE.YELLOW, 12);
+        }
+        const relicWaves = this.level.relicWaves || [];
+        const triggerRelic = this.isEndless ? (this.waveIndex % 2 === 0) : (relicWaves.indexOf(this.waveIndex) >= 0);
+        if (triggerRelic) {
+          this.openRelicChoice();
+        } else {
+          this.waveCooldown = 2.2;
+        }
+      }
+    }
+  }
+
+  startNextWave() {
+    let waveDef;
+    if (this.isEndless) {
+      this.waveIndex += 1;
+      waveDef = this.buildEndlessWave(this.waveIndex);
+    } else {
+      if (this.waveIndex >= this.level.waves.length) {
+        this.allWavesDone = true;
+        return;
+      }
+      waveDef = this.level.waves[this.waveIndex];
+      this.waveIndex += 1;
+    }
+
+    this.waveRunning = true;
+    this.spawnGroups = [];
+    let hasBoss = false;
+    for (let i = 0; i < waveDef.length; i++) {
+      if (waveDef[i].type.indexOf('boss_') === 0) hasBoss = true;
+      this.spawnGroups.push({
+        type: waveDef[i].type,
+        remaining: waveDef[i].count,
+        interval: waveDef[i].interval,
+        timer: i * 0.45,
+      });
+    }
+    const label = this.isEndless ? `无尽第 ${this.waveIndex} 波` : `第 ${this.waveIndex} / ${this.level.waves.length} 波`;
+    this.particles.showBanner(hasBoss ? '魔王BOSS来袭！' : label, 1.5);
+  }
+
+  callWaveEarly() {
+    if (this.waveRunning || this.enemies.length > 0 || (!this.isEndless && this.allWavesDone)) return;
+    this.gold += 15;
+    this.audio.play('coin', 50);
+    const ct = this.coinTargetPos();
+    this.particles.spawnFlyingCoins(SCREEN_WIDTH / 2, this.boardRect.y + 30, ct.x, ct.y, 3);
+    this.particles.spawnFloatingText(SCREEN_WIDTH / 2, this.boardRect.y + 42, '+15 抢跑金', PALETTE.YELLOW, 12);
+    this.waveCooldown = 0;
+    this.startNextWave();
+  }
+
+  spawnEnemy(typeId) {
+    const hpScale = 1 + (this.waveIndex - 1) * (this.isEndless ? 0.22 : 0.14);
+    const e = new Enemy(typeId, this.level.waypoints, this.level.portals, hpScale);
+    const p = this.gridToPx(e.col, e.row);
+    e.x = p.x;
+    e.y = p.y;
+    this.enemies.push(e);
+  }
+
+  handleTowerAttack(tower, target, targetType, stats) {
+    const tp = this.gridToPx(tower.col, tower.row);
+    const tx = target.x !== undefined ? target.x : target.px;
+    const ty = target.y !== undefined ? target.y : target.py;
+    const dx = tx - tp.x;
+    const dy = ty - tp.y;
+    const dist = Math.hypot(dx, dy) || 1;
+
+    if (tower.type === 'sun') {
+      this.audio.play('pop', 110);
+      this.arcs.push(new VisualArc('aura', [tp], stats.range * this.cellSize, '#FDE047', 0.24));
+      for (let i = this.enemies.length - 1; i >= 0; i--) {
+        const e = this.enemies[i];
+        if (!e.alive) continue;
+        if (Math.hypot(e.col - tower.col, e.row - tower.row) <= stats.range) {
+          this.applyDamageToEntity(e, stats.damage, 1, stats);
+          if (e.alive && stats.burn > 0) e.applyBurn(stats.burn, 2.5);
+        }
+      }
+      for (let i = this.obstacles.length - 1; i >= 0; i--) {
+        const obs = this.obstacles[i];
+        if (!obs.alive) continue;
+        if (Math.hypot(obs.col - tower.col, obs.row - tower.row) <= stats.range) {
+          this.applyDamageToEntity(obs, stats.damage, 1, stats);
+        }
+      }
+      return;
+    }
+
+    if (tower.type === 'tesla') {
+      this.audio.play('pop', 90);
+      const pts = [{ x: tp.x, y: tp.y }];
+      const hitSet = new Set();
+      let cur = target;
+      for (let hop = 0; hop < stats.chains; hop++) {
+        if (!cur || !cur.alive) break;
+        hitSet.add(cur);
+        const cx = cur.x !== undefined ? cur.x : cur.px;
+        const cy = cur.y !== undefined ? cur.y : cur.py;
+        pts.push({ x: cx, y: cy });
+        const hopDmg = Math.round(stats.damage * Math.pow(0.84, hop));
+        this.applyDamageToEntity(cur, hopDmg, stats.armorPierce, stats);
+
+        let next = null;
+        let bestD = 2.1;
+        for (let i = 0; i < this.enemies.length; i++) {
+          const cand = this.enemies[i];
+          if (!cand.alive || hitSet.has(cand)) continue;
+          const d = Math.hypot(cand.col - (cur.col || 0), cand.row - (cur.row || 0));
+          if (d < bestD) {
+            bestD = d;
+            next = cand;
+          }
+        }
+        cur = next;
+      }
+      this.arcs.push(new VisualArc('lightning', pts, 0, '#A78BFA', 0.2));
+      return;
+    }
+
+    this.audio.play('pop', 85);
+    const kind = tower.cfg.attackType;
+    this.projectiles.push(new Projectile({
+      kind,
+      x: tp.x,
+      y: tp.y,
+      vx: (dx / dist) * stats.speed,
+      vy: (dy / dist) * stats.speed,
+      speed: stats.speed,
+      target,
+      damage: stats.damage,
+      stats,
+      color: tower.cfg.color,
+      maxDist: stats.range * this.cellSize * 1.15,
+      boomerang: stats.boomerang,
+    }));
+  }
+
+  handleProjectileHit(entity, baseDmg, proj) {
+    this.applyDamageToEntity(entity, baseDmg, 1, proj.stats);
+  }
+
+  handleSplashBoom(bx, by, radiusPx, baseDmg, proj) {
+    const isIce = proj.kind === 'ice';
+    this.particles.burst(bx, by, isIce ? '#7DD3FC' : '#FB923C', isIce ? 7 : 10);
+    if (!isIce) this.audio.play('boom', 140);
+
+    for (let i = this.enemies.length - 1; i >= 0; i--) {
+      const e = this.enemies[i];
+      if (!e.alive) continue;
+      if (Math.hypot(e.x - bx, e.y - by) <= radiusPx) {
+        this.applyDamageToEntity(e, baseDmg, 1, proj.stats);
+        if (e.alive && isIce) {
+          e.applySlow(proj.stats.slow || 0.4, proj.stats.slowDur || 2.5);
+          if (proj.stats.freezeChance && Math.random() < proj.stats.freezeChance) {
+            e.applyFreeze(1.1);
+            this.particles.spawnFloatingText(e.x, e.y - 16, '冻住!', '#BAE6FD', 11);
+          }
+        }
+      }
+    }
+    if (!isIce) {
+      for (let i = this.obstacles.length - 1; i >= 0; i--) {
+        const obs = this.obstacles[i];
+        if (!obs.alive) continue;
+        if (Math.hypot(obs.px - bx, obs.py - by) <= radiusPx * 0.85) {
+          this.applyDamageToEntity(obs, Math.round(baseDmg * 0.65), 1, proj.stats);
+        }
+      }
+    }
+  }
+
+  applyDamageToEntity(entity, baseDmg, armorPierce, stats) {
+    if (!entity || !entity.alive) return;
+    const isCrit = Math.random() < this.mods.critChance;
+    let dmg = isCrit ? Math.round(baseDmg * 2.0) : baseDmg;
+
+    if (entity.waypoints) {
+      const dealt = entity.takeDamage(dmg, armorPierce, this.mods.slowVulnBonus);
+      if (isCrit) {
+        this.particles.spawnFloatingText(entity.x, entity.y - 16, `暴击 ${dealt}!`, '#FDE047', 14);
+      }
+      if (!entity.alive) {
+        this.onEnemyDead(entity);
+      }
+    } else {
+      dmg = Math.round(dmg * this.mods.obstacleDmgMult);
+      const broke = entity.takeDamage(dmg);
+      if (broke) {
+        this.onObstacleDestroyed(entity);
+      }
+    }
+  }
+
+  onEnemyDead(enemy) {
+    if (this.focusTarget === enemy) this.focusTarget = null;
+    this.particles.burst(enemy.x, enemy.y, enemy.cfg.color, enemy.isBoss ? 22 : 9);
+
+    if (enemy.cfg.splitTo && enemy.cfg.splitCount) {
+      for (let s = 0; s < enemy.cfg.splitCount; s++) {
+        const child = new Enemy(enemy.cfg.splitTo, this.level.waypoints, this.level.portals, enemy.hpScale || 1);
+        child.wpIndex = enemy.wpIndex;
+        child.col = enemy.col + (Math.random() - 0.5) * 0.25;
+        child.row = enemy.row + (Math.random() - 0.5) * 0.25;
+        child.progress = enemy.progress;
+        const px = this.gridToPx(child.col, child.row);
+        child.x = px.x;
+        child.y = px.y;
+        this.enemies.push(child);
+      }
+      this.particles.spawnFloatingText(enemy.x, enemy.y - 18, '一拆变俩!', '#FDE047', 12);
+    }
+
+    const dbl = Math.random() < this.mods.doubleCoinChance ? 2 : 1;
+    const gain = enemy.reward * dbl;
+    this.gold += gain;
+    this.audio.play('coin', 90);
+    const ct = this.coinTargetPos();
+    this.particles.spawnFlyingCoins(enemy.x, enemy.y, ct.x, ct.y, enemy.isBoss ? 8 : 3);
+    this.particles.spawnFloatingText(enemy.x, enemy.y - 12, dbl > 1 ? `+${gain} 暴富!` : `+${gain}`, PALETTE.YELLOW, 12);
+
+    if (this.rageTimer <= 0) {
+      this.rageCharge = Math.min(100, this.rageCharge + (enemy.isBoss ? 40 : 6));
+    }
+  }
+
+  onObstacleDestroyed(obs) {
+    if (this.focusTarget === obs) this.focusTarget = null;
+    if (this.databus.recordObstacleCleared) {
+      this.databus.recordObstacleCleared(obs.type === 'mystery_box');
+    }
+    const gain = obs.reward + this.mods.obstacleBonusGold;
+    this.gold += gain;
+    this.audio.play('coin', 60);
+    const ct = this.coinTargetPos();
+    this.particles.burst(obs.px, obs.py, '#FDE047', 12);
+    this.particles.spawnFlyingCoins(obs.px, obs.py, ct.x, ct.y, 4);
+    this.particles.spawnFloatingText(obs.px, obs.py - 12, `+${gain}`, PALETTE.YELLOW, 13);
+
+    if (obs.type === 'bomb_barrel') {
+      this.audio.play('boom', 60);
+      this.shakeTimer = 0.25;
+      this.particles.burst(obs.px, obs.py, '#EF4444', 22);
+      this.particles.spawnFloatingText(obs.px, obs.py - 28, '煤气罐大爆炸!', '#FB7185', 15);
+      const boomR = this.cellSize * 2.1;
+      for (let i = this.enemies.length - 1; i >= 0; i--) {
+        const e = this.enemies[i];
+        if (e.alive && Math.hypot(e.x - obs.px, e.y - obs.py) <= boomR) {
+          this.applyDamageToEntity(e, 260, 1.5, {});
+        }
+      }
+      for (let i = this.obstacles.length - 1; i >= 0; i--) {
+        const o2 = this.obstacles[i];
+        if (o2.alive && o2 !== obs && Math.hypot(o2.px - obs.px, o2.py - obs.py) <= boomR) {
+          this.applyDamageToEntity(o2, 160, 1, {});
+        }
+      }
+    } else if (obs.type === 'ice_barrel') {
+      this.audio.play('freeze', 60);
+      this.particles.burst(obs.px, obs.py, '#38BDF8', 20);
+      this.particles.spawnFloatingText(obs.px, obs.py - 28, '冰冻罐暴雪!', '#7DD3FC', 15);
+      const freezeR = this.cellSize * 2.4;
+      for (let i = this.enemies.length - 1; i >= 0; i--) {
+        const e = this.enemies[i];
+        if (e.alive && Math.hypot(e.x - obs.px, e.y - obs.py) <= freezeR) {
+          e.applyFreeze(3.6);
+          this.applyDamageToEntity(e, 95, 1.2, {});
+        }
+      }
+    } else if (obs.type === 'mystery_box') {
+      this.triggerMysteryBox(obs);
+    }
+
+    let remain = 0;
+    for (let i = 0; i < this.obstacles.length; i++) {
+      if (this.obstacles[i].alive) remain++;
+    }
+    if (remain === 0 && !this.allObstaclesBonusGiven) {
+      this.allObstaclesBonusGiven = true;
+      this.particles.showBanner('道具全清！额外 +120 金币！', 2.0);
+      this.gold += 120;
+      this.audio.play('victory', 100);
+    }
+  }
+
+  triggerMysteryBox(obs) {
+    const roll = Math.random();
+    if (roll < 0.45) {
+      const pool = this.level.allowedTowers || TOWER_LIST;
+      const tId = pool[Math.floor(Math.random() * pool.length)];
+      const t = new Tower(tId, obs.col, obs.row, this.isWifiTile(obs.col, obs.row));
+      t.level = 2;
+      this.towers.push(t);
+      this.audio.play('upgrade', 50);
+      this.particles.spawnFloatingText(obs.px, obs.py - 28, `盲盒爆神塔: ${t.cfg.shortName}Lv2!`, '#F472B6', 14);
+    } else if (roll < 0.75) {
+      this.gold += 140;
+      const ct = this.coinTargetPos();
+      this.particles.spawnFlyingCoins(obs.px, obs.py, ct.x, ct.y, 8);
+      this.particles.spawnFloatingText(obs.px, obs.py - 28, '盲盒暴富 +140G!', '#FDE047', 14);
+    } else {
+      this.triggerFreezeAll(3.5, true);
+      this.particles.spawnFloatingText(obs.px, obs.py - 28, '盲盒开冰箱: 全屏冻住!', '#7DD3FC', 14);
+    }
+  }
+
+  triggerAirdropTower() {
+    if (this.airdropUsed) return;
+    // Find best empty tile (prefer WiFi tile, else any non-path non-obstacle tile)
+    let targetCell = null;
+    const wifi = this.level.wifiTiles || [];
+    for (let i = 0; i < wifi.length; i++) {
+      const c = wifi[i][0];
+      const r = wifi[i][1];
+      if (!this.getTowerAt(c, r) && !this.getObstacleAt(c, r)) {
+        targetCell = { col: c, row: r };
+        break;
+      }
+    }
+    if (!targetCell) {
+      for (let r = 1; r < this.level.rows - 1 && !targetCell; r++) {
+        for (let c = 1; c < this.level.cols - 1 && !targetCell; c++) {
+          if (!this.mapRenderer.isPathCell(c, r) && !this.getTowerAt(c, r) && !this.getObstacleAt(c, r)) {
+            targetCell = { col: c, row: r };
+          }
+        }
+      }
+    }
+    this.airdropUsed = true;
+    this.gold += 80;
+    if (targetCell) {
+      const pool = this.level.allowedTowers || TOWER_LIST;
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      const t = new Tower(pick, targetCell.col, targetCell.row, this.isWifiTile(targetCell.col, targetCell.row));
+      t.level = 3;
+      this.towers.push(t);
+      const p = this.gridToPx(t.col, t.row);
+      this.particles.burst(p.x, p.y, PALETTE.YELLOW, 18);
+      this.particles.showBanner(`空降3级神塔: ${t.cfg.shortName} +80金币!`, 1.8);
+    }
+    this.audio.play('victory', 80);
+  }
+
+  openRelicChoice() {
+    const shuffled = RELIC_POOL.slice().sort(() => Math.random() - 0.5);
+    this.relicChoices = shuffled.slice(0, 3);
+    this.selectedEmptyCell = null;
+    this.selectedTower = null;
+  }
+
+  pickRelic(relic) {
+    this.pickedRelics.push(relic);
+    relic.apply(this.mods, this);
+    this.relicChoices = null;
+    this.waveCooldown = 1.2;
+    this.audio.play('upgrade', 50);
+    this.particles.showBanner(`获得秘宝: ${relic.title}`, 1.4);
+  }
+
+  triggerFreezeAll(duration, free) {
+    if (!free) {
+      if (this.freezeCd > 0) return;
+      if (this.gold < 70) {
+        if (this.adManager && this.adManager.isRewardedAvailable()) {
+          this.skillRescueSkill = 'freeze';
+        } else {
+          this.particles.showBanner('金币不足 70，消灭怪物赚金币吧！', 1.1);
+        }
+        return;
+      }
+      this.gold -= 70;
+      this.freezeCd = 16 * this.mods.skillCooldownMult;
+    }
+    this.audio.play('freeze', 60);
+    this.particles.triggerFreezeOverlay(duration || 4.0);
+    for (let i = 0; i < this.enemies.length; i++) {
+      if (this.enemies[i].alive) {
+        this.enemies[i].applyFreeze(duration || 4.0);
+      }
+    }
+    this.carrot.say('冰镇一下冷静冷静!');
+  }
+
+  triggerNukeAll() {
+    if (this.nukeCd > 0) return;
+    if (this.gold < 110) {
+      if (this.adManager && this.adManager.isRewardedAvailable()) {
+        this.skillRescueSkill = 'nuke';
+      } else {
+        this.particles.showBanner('金币不足 110，继续攒钱放核弹！', 1.1);
+      }
+      return;
+    }
+    this.gold -= 110;
+    this.executeNuke();
+  }
+
+  executeNuke() {
+    this.nukeCd = 20 * this.mods.skillCooldownMult;
+    this.audio.play('boom', 60);
+    this.shakeTimer = 0.35;
+    this.particles.triggerNukeFlash();
+    for (let i = this.enemies.length - 1; i >= 0; i--) {
+      const e = this.enemies[i];
+      if (e.alive) {
+        this.applyDamageToEntity(e, e.isBoss ? 360 : 280, 2.0, {});
+      }
+    }
+    this.carrot.say('吃我一记大萝卜核弹!');
+  }
+
+  triggerRage() {
+    if (this.rageCharge < 100 || this.rageTimer > 0) return;
+    this.rageCharge = 0;
+    this.rageTimer = 7.0;
+    this.mods.rageActive = true;
+    this.audio.play('upgrade', 60);
+    this.particles.showBanner('萝卜狂暴！全塔攻速狂飙！', 1.6);
+    this.carrot.say('冲鸭！火力全开！');
+  }
+
+  triggerWin() {
+    this.relicChoices = null;
+    this.skillRescueSkill = null;
+    this.paused = false;
+    this.resultState = 'win';
+    this.audio.play('victory', 100);
+    let obsLeft = 0;
+    for (let i = 0; i < this.obstacles.length; i++) {
+      if (this.obstacles[i].alive) obsLeft++;
+    }
+    const goldenCarrot = this.carrot.hp >= this.carrot.maxHp;
+    const allClear = obsLeft === 0;
+    const stars = goldenCarrot ? 3 : (this.carrot.hp >= 5 ? 2 : 1);
+    const rewardCoins = 120 + stars * 40 + (allClear ? 60 : 0);
+    this.rewardSummary = { stars, goldenCarrot, allClear, rewardCoins };
+    this.databus.recordLevelWin(this.level.id, stars, goldenCarrot, allClear, rewardCoins);
+    if (this.network) this.network.syncProgress(this.databus);
+  }
+
+  triggerLose() {
+    this.resultState = 'lose';
+    this.audio.play('ouch', 100);
+    if (this.isEndless) {
+      const clearedWaves = Math.max(0, this.waveIndex - 1);
+      this.databus.recordEndlessWave(clearedWaves);
+      const totalEarned = clearedWaves * 25;
+      const deltaCoins = Math.max(0, totalEarned - this.endlessCoinsAwarded);
+      if (deltaCoins > 0) {
+        this.databus.addCoins(deltaCoins);
+        this.endlessCoinsAwarded += deltaCoins;
+      }
+      this.rewardSummary = { endlessWaves: clearedWaves, rewardCoins: totalEarned };
+      if (this.network) this.network.syncProgress(this.databus, clearedWaves * 120);
+    }
+  }
+
+  render(ctx) {
+    this.uiHitboxes = {};
+
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, SCREEN_HEIGHT);
+    bgGrad.addColorStop(0, this.theme.bgTop);
+    bgGrad.addColorStop(1, this.theme.bgBottom);
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+
+    ctx.save();
+    if (this.shakeTimer > 0) {
+      ctx.translate((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8);
+    }
+
+    this.mapRenderer.render(ctx, this.time);
+
+    if (this.selectedEmptyCell) {
+      const p = this.gridToPx(this.selectedEmptyCell.col, this.selectedEmptyCell.row);
+      ctx.save();
+      roundRectPath(
+        ctx,
+        p.x - this.cellSize * 0.45,
+        p.y - this.cellSize * 0.45,
+        this.cellSize * 0.9,
+        this.cellSize * 0.9,
+        10
+      );
+      ctx.fillStyle = 'rgba(253, 224, 71, 0.45)';
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = PALETTE.ORANGE;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    for (let i = 0; i < this.obstacles.length; i++) {
+      const obs = this.obstacles[i];
+      obs.render(ctx, obs.px, obs.py, this.cellSize, this.focusTarget === obs);
+    }
+
+    for (let i = 0; i < this.towers.length; i++) {
+      const t = this.towers[i];
+      const tp = this.gridToPx(t.col, t.row);
+      t.render(ctx, tp.x, tp.y, this.cellSize, this.selectedTower === t, this.mods);
+    }
+
+    const cp = this.carrotPx();
+    let isDanger = false;
+    for (let i = 0; i < this.enemies.length; i++) {
+      if (Math.hypot(this.enemies[i].col - this.carrot.col, this.enemies[i].row - this.carrot.row) < 2.2) {
+        isDanger = true;
+        break;
+      }
+    }
+    this.carrot.render(ctx, cp.x, cp.y, this.cellSize, isDanger, this.rageTimer);
+
+    for (let i = 0; i < this.enemies.length; i++) {
+      this.enemies[i].render(ctx, this.cellSize, this.focusTarget === this.enemies[i]);
+    }
+
+    for (let i = 0; i < this.arcs.length; i++) this.arcs[i].render(ctx);
+    for (let i = 0; i < this.projectiles.length; i++) this.projectiles[i].render(ctx);
+
+    this.particles.render(ctx, SCREEN_WIDTH, SCREEN_HEIGHT);
+
+    // Boss HP Banner at top of battlefield
+    this.renderBossBar(ctx);
+
+    // Early Wave +15 Gold Pill & Wave-1 Optional Airdrop Pill
+    this.renderFloatingActionPills(ctx);
+
+    this.renderSelectionOverlay(ctx);
+
+    ctx.restore();
+
+    this.renderTopHud(ctx);
+    this.renderBottomDock(ctx);
+
+    if (this.relicChoices) this.renderRelicModal(ctx);
+    else if (this.skillRescueSkill) this.renderSkillRescueModal(ctx);
+    else if (this.paused) this.renderPauseModal(ctx);
+    else if (this.resultState) this.renderResultModal(ctx);
+  }
+
+  renderBossBar(ctx) {
+    let boss = null;
+    for (let i = 0; i < this.enemies.length; i++) {
+      if (this.enemies[i].alive && this.enemies[i].isBoss) {
+        boss = this.enemies[i];
+        break;
+      }
+    }
+    if (!boss) return;
+
+    ctx.save();
+    const bw = Math.min(250, SCREEN_WIDTH - 36);
+    const bx = SCREEN_WIDTH / 2 - bw / 2;
+    const by = this.actionBarY;
+    drawCartoonCard(ctx, bx, by, bw, 34, {
+      radius: 17,
+      fill: PALETTE.CARD_CREAM,
+      lip: 3,
+      borderWidth: 2.5,
+      gloss: false,
+    });
+    drawCrownIcon(ctx, bx + 18, by + 17, 9);
+    const barX = bx + 34;
+    const barW = bw - 46;
+    const ratio = Math.max(0, boss.hp / boss.maxHp);
+    roundRectPath(ctx, barX, by + 19, barW, 8, 4);
+    ctx.fillStyle = PALETTE.INK;
+    ctx.fill();
+    roundRectPath(ctx, barX + 1, by + 20, Math.max(0, (barW - 2) * ratio), 6, 3);
+    ctx.fillStyle = '#EF4444';
+    ctx.fill();
+
+    ctx.font = `800 10px ${FONT_FAMILY}`;
+    ctx.fillStyle = PALETTE.INK;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${boss.cfg.name} (${boss.hp}/${boss.maxHp})`, barX, by + 10);
+    ctx.restore();
+  }
+
+  getNextWavePreviewText(compact) {
+    let groups = null;
+    if (this.isEndless) {
+      groups = this.buildEndlessWave(this.waveIndex + 1);
+    } else if (this.waveIndex < this.level.waves.length) {
+      groups = this.level.waves[this.waveIndex];
+    }
+    if (!groups || groups.length === 0) return '';
+    const seen = {};
+    const names = [];
+    for (let i = 0; i < groups.length; i++) {
+      const t = groups[i].type;
+      if (seen[t] || !ENEMY_CONFIGS[t]) continue;
+      seen[t] = true;
+      const full = ENEMY_CONFIGS[t].name;
+      names.push(compact ? (full.length > 3 ? full.slice(-3) : full) : full);
+    }
+    return names.slice(0, 2).join(compact ? '/' : '·');
+  }
+
+  renderFloatingActionPills(ctx) {
+    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const showAirdrop = hasAd && !this.airdropUsed && this.waveIndex <= 1;
+    const showEarly = !this.waveRunning && this.enemies.length === 0 && (this.isEndless || !this.allWavesDone);
+
+    // Optional Wave 1 Airdrop 3-tier tower IAA pill in action strip
+    if (showAirdrop) {
+      const aw = 116;
+      const ah = 34;
+      const ax = 12;
+      const ay = this.actionBarY;
+      const rect = { x: ax, y: ay, w: aw, h: ah };
+      this.uiHitboxes.airdropBtn = rect;
+      drawJellyButton(ctx, rect.x, rect.y, rect.w, rect.h, {
+        fill: PALETTE.YELLOW,
+        icon: drawTvAdIcon,
+        label: '空降3级神塔',
+        textColor: PALETTE.INK,
+        textStrokeWidth: 0,
+        fontSize: 11,
+        lip: 3,
+      });
+    }
+
+    // Early wave button + Next-Wave Enemy Preview pill in action strip above board
+    if (showEarly) {
+      const ew = showAirdrop ? 114 : 132;
+      const eh = 34;
+      const ex = SCREEN_WIDTH - ew - 12;
+      const ey = this.actionBarY;
+      const rect = { x: ex, y: ey, w: ew, h: eh };
+      this.uiHitboxes.earlyWave = rect;
+      drawJellyButton(ctx, rect.x, rect.y, rect.w, rect.h, {
+        fill: PALETTE.MINT_LIGHT,
+        icon: (c, cx, cy, r) => drawPlayIcon(c, cx, cy, r * 0.85, PALETTE.INK, 'none'),
+        label: showAirdrop ? '提前开波' : '提前开波 +15',
+        textColor: PALETTE.INK,
+        textStrokeWidth: 0,
+        fontSize: 11,
+        lip: 3,
+      });
+
+      const leftStart = showAirdrop ? 132 : 12;
+      const previewW = ex - leftStart - 6;
+      const previewNames = this.getNextWavePreviewText(previewW < 155);
+      if (previewNames && previewW >= 86) {
+        drawCartoonCard(ctx, leftStart, ey + 2, previewW, 30, {
+          radius: 15,
+          fill: PALETTE.CARD_CREAM,
+          lip: 2,
+          borderWidth: 2,
+          gloss: false,
+        });
+        ctx.save();
+        ctx.font = `800 ${previewW < 155 ? 10 : 11}px ${FONT_FAMILY}`;
+        ctx.fillStyle = PALETTE.INK;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`下波: ${previewNames}`, leftStart + previewW / 2, ey + 16);
+        ctx.restore();
+      }
+    }
+
+    // Gentle non-blocking Level 1-1 onboarding hint pill until first build/selection
+    if (!this.isEndless && this.level.id === 1 && this.towers.length === 0 && !this.selectedEmptyCell && !this.selectedTower && !this.relicChoices && !this.paused && !this.resultState) {
+      const hw = Math.min(256, SCREEN_WIDTH - 36);
+      const hx = (SCREEN_WIDTH - hw) / 2;
+      const hy = this.dockY - 28;
+      ctx.save();
+      drawCartoonCard(ctx, hx, hy, hw, 24, {
+        radius: 12,
+        fill: 'rgba(255, 253, 247, 0.94)',
+        lip: 2,
+        borderWidth: 2,
+        gloss: false,
+      });
+      ctx.font = `800 11px ${FONT_FAMILY}`;
+      ctx.fillStyle = PALETTE.INK;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('点击草地建塔 · 点击盲盒可集火', SCREEN_WIDTH / 2, hy + 11);
+      ctx.restore();
+    }
+  }
+
+  renderTopHud(ctx) {
+    const y = this.topBarY;
+    const h = 36;
+
+    const pauseRect = { x: 10, y, w: 38, h };
+    this.uiHitboxes.pause = pauseRect;
+    drawJellyButton(ctx, pauseRect.x, pauseRect.y, pauseRect.w, pauseRect.h, {
+      fill: PALETTE.WHITE,
+      icon: drawPauseIcon,
+      lip: 3,
+      radius: 18,
+    });
+
+    const waveX = 54;
+    const waveW = Math.min(100, SCREEN_WIDTH * 0.26);
+    ctx.save();
+    roundRectPath(ctx, waveX, y + 3, waveW, h, h / 2);
+    ctx.fillStyle = PALETTE.INK;
+    ctx.fill();
+    roundRectPath(ctx, waveX, y, waveW, h, h / 2);
+    ctx.fillStyle = PALETTE.YELLOW;
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = PALETTE.INK;
+    ctx.stroke();
+    ctx.font = `800 13px ${FONT_FAMILY}`;
+    ctx.fillStyle = PALETTE.INK;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const waveLabel = this.isEndless
+      ? `无尽 ${Math.max(1, this.waveIndex)} 波`
+      : `第 ${Math.max(1, this.waveIndex)}/${this.level.waves.length} 波`;
+    ctx.fillText(waveLabel, waveX + waveW / 2, y + h / 2 + 1);
+    ctx.restore();
+
+    const spdRect = { x: waveX + waveW + 6, y, w: 46, h };
+    this.uiHitboxes.speed = spdRect;
+    drawJellyButton(ctx, spdRect.x, spdRect.y, spdRect.w, spdRect.h, {
+      fill: this.speedMult > 1 ? PALETTE.SKY : PALETTE.WHITE,
+      label: `${this.speedMult}x`,
+      textColor: this.speedMult > 1 ? PALETTE.WHITE : PALETTE.INK,
+      textStrokeWidth: this.speedMult > 1 ? 2.5 : 0,
+      fontSize: 14,
+      lip: 3,
+    });
+
+    const coinX = spdRect.x + spdRect.w + 6;
+    const hpW = 68;
+    const hpX = SCREEN_WIDTH - 10 - hpW;
+    const coinW = Math.max(72, hpX - coinX - 6);
+    drawResourcePill(ctx, coinX, y, coinW, h, PALETTE.MINT_LIGHT, drawCoinIcon, `${this.gold}`);
+    drawResourcePill(ctx, hpX, y, hpW, h, PALETTE.PEACH, drawHeartIcon, `${this.carrot.hp}`);
+  }
+
+  renderBottomDock(ctx) {
+    const y = this.dockY;
+    const h = this.dockH;
+    const x = 10;
+    const w = SCREEN_WIDTH - 20;
+
+    drawCartoonCard(ctx, x, y, w, h, {
+      radius: 22,
+      fill: PALETTE.CARD_CREAM,
+      lip: 5,
+      borderWidth: 3,
+    });
+
+    const pad = 10;
+    const btnH = h - 18;
+    const btnW = Math.floor((w - pad * 4) * 0.31);
+
+    const fRect = { x: x + pad, y: y + 7, w: btnW, h: btnH };
+    this.uiHitboxes.skillFreeze = fRect;
+    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const fReady = this.freezeCd <= 0 && this.gold >= 70;
+    const fCanFreeAd = hasAd && this.freezeCd <= 0 && this.gold < 70;
+    drawJellyButton(ctx, fRect.x, fRect.y, fRect.w, fRect.h, {
+      fill: this.freezeCd > 0 ? '#CBD5E1' : '#7DD3FC',
+      icon: drawSnowflakeIcon,
+      label: this.freezeCd > 0 ? `${Math.ceil(this.freezeCd)}s` : (fCanFreeAd ? '急冻 免费' : '急冻 70'),
+      fontSize: 12,
+      textColor: (this.freezeCd > 0 || (!fReady && !fCanFreeAd)) ? '#64748B' : PALETTE.INK,
+      textStrokeWidth: 0,
+      disabled: !fReady && !fCanFreeAd,
+      lip: 4,
+      radius: 16,
+    });
+
+    const nRect = { x: fRect.x + btnW + pad, y: y + 7, w: btnW, h: btnH };
+    this.uiHitboxes.skillNuke = nRect;
+    const nReady = this.nukeCd <= 0 && this.gold >= 110;
+    const nCanFreeAd = hasAd && this.nukeCd <= 0 && this.gold < 110;
+    drawJellyButton(ctx, nRect.x, nRect.y, nRect.w, nRect.h, {
+      fill: this.nukeCd > 0 ? '#CBD5E1' : PALETTE.ORANGE_LIGHT,
+      icon: drawBombIcon,
+      label: this.nukeCd > 0 ? `${Math.ceil(this.nukeCd)}s` : (nCanFreeAd ? '核弹 免费' : '核弹 110'),
+      fontSize: 12,
+      textColor: (this.nukeCd > 0 || (!nReady && !nCanFreeAd)) ? '#64748B' : PALETTE.WHITE,
+      textStrokeWidth: (this.nukeCd > 0 || (!nReady && !nCanFreeAd)) ? 0 : 2.5,
+      disabled: !nReady && !nCanFreeAd,
+      lip: 4,
+      radius: 16,
+    });
+
+    const rX = nRect.x + btnW + pad;
+    const rW = x + w - pad - rX;
+    const rRect = { x: rX, y: y + 7, w: rW, h: btnH };
+    this.uiHitboxes.skillRage = rRect;
+    const rageFull = this.rageCharge >= 100 || this.rageTimer > 0;
+    drawCartoonCard(ctx, rRect.x, rRect.y, rRect.w, rRect.h, {
+      radius: 16,
+      fill: this.rageTimer > 0 ? PALETTE.ORANGE : (rageFull ? PALETTE.YELLOW : '#F1F5F9'),
+      lip: 4,
+      borderWidth: 2.5,
+    });
+    if (this.rageTimer <= 0) {
+      const fillW = Math.max(0, (rRect.w - 8) * (this.rageCharge / 100));
+      if (fillW > 4) {
+        roundRectPath(ctx, rRect.x + 4, rRect.y + 4, fillW, rRect.h - 8, 12);
+        ctx.fillStyle = rageFull ? PALETTE.YELLOW : '#FDBA74';
+        ctx.fill();
+      }
+    }
+    drawBoltIcon(ctx, rRect.x + 17, rRect.y + rRect.h / 2, 8.5, this.rageTimer > 0 ? PALETTE.WHITE : PALETTE.YELLOW);
+    drawOutlinedText(
+      ctx,
+      this.rageTimer > 0 ? `狂暴 ${this.rageTimer.toFixed(1)}s` : (rageFull ? '点击狂暴!' : `怒气 ${Math.floor(this.rageCharge)}%`),
+      rRect.x + rRect.w * 0.57,
+      rRect.y + rRect.h / 2,
+      {
+        size: 12,
+        fill: this.rageTimer > 0 ? PALETTE.WHITE : PALETTE.INK,
+        stroke: this.rageTimer > 0 ? PALETTE.INK : PALETTE.WHITE,
+        lineWidth: 2.5,
+      }
+    );
+  }
+
+  renderSelectionOverlay(ctx) {
+    this.uiHitboxes.buildOptions = [];
+    this.uiHitboxes.upgradeBtn = null;
+    this.uiHitboxes.sellBtn = null;
+
+    if (this.selectedEmptyCell) {
+      ctx.save();
+      const allowed = this.level.allowedTowers || TOWER_LIST;
+      const p = this.gridToPx(this.selectedEmptyCell.col, this.selectedEmptyCell.row);
+      const itemW = 54;
+      const itemH = 66;
+      const gap = 6;
+      const totalW = allowed.length * itemW + (allowed.length - 1) * gap + 16;
+      const bx = Math.min(Math.max(10, p.x - totalW / 2), SCREEN_WIDTH - totalW - 10);
+      const placeBelow = p.y - itemH - 34 < this.boardRect.y;
+      const by = placeBelow ? p.y + this.cellSize * 0.55 : p.y - this.cellSize * 0.55 - itemH - 12;
+
+      drawCartoonCard(ctx, bx, by, totalW, itemH + 12, {
+        radius: 18,
+        fill: PALETTE.CARD_CREAM,
+        lip: 5,
+        borderWidth: 3,
+      });
+
+      for (let i = 0; i < allowed.length; i++) {
+        const tId = allowed[i];
+        const cfg = TOWER_CONFIGS[tId];
+        const cost = this.getTowerCost(tId);
+        const canAfford = this.gold >= cost;
+        const ix = bx + 8 + i * (itemW + gap);
+        const iy = by + 6;
+        const rect = { x: ix, y: iy, w: itemW, h: itemH, towerId: tId };
+        this.uiHitboxes.buildOptions.push(rect);
+
+        drawCartoonCard(ctx, ix, iy, itemW, itemH, {
+          radius: 13,
+          fill: canAfford ? '#FFFFFF' : '#E2E8F0',
+          lip: 3,
+          borderWidth: 2,
+          gloss: false,
+        });
+        drawTowerSprite(ctx, tId, 1, ix + itemW / 2, iy + 24, 42, { hideStars: true });
+        ctx.font = `800 10px ${FONT_FAMILY}`;
+        ctx.fillStyle = PALETTE.INK;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(cfg.shortName, ix + itemW / 2, iy + 46);
+
+        drawCoinIcon(ctx, ix + 15, iy + 58, 5.5);
+        ctx.font = `800 11px ${FONT_FAMILY}`;
+        ctx.fillStyle = canAfford ? '#059669' : '#DC2626';
+        ctx.textAlign = 'left';
+        ctx.fillText(`${cost}`, ix + 24, iy + 58.5);
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (this.selectedTower) {
+      ctx.save();
+      const t = this.selectedTower;
+      const p = this.gridToPx(t.col, t.row);
+      const panelW = 208;
+      const panelH = 88;
+      const px = Math.min(Math.max(10, p.x - panelW / 2), SCREEN_WIDTH - panelW - 10);
+      const placeBelow = p.y - panelH - 36 < this.boardRect.y;
+      const py = placeBelow ? p.y + this.cellSize * 0.55 : p.y - this.cellSize * 0.55 - panelH - 8;
+
+      drawCartoonCard(ctx, px, py, panelW, panelH, {
+        radius: 18,
+        fill: PALETTE.CARD_CREAM,
+        lip: 5,
+        borderWidth: 3,
+      });
+
+      // Transparent stats tooltip row (reflects permanent tech + relics + WiFi)
+      const curStats = t.getStats(this.mods);
+      let nextDamage = null;
+      if (t.canUpgrade()) {
+        t.level += 1;
+        nextDamage = t.getStats(this.mods).damage;
+        t.level -= 1;
+      }
+      const techLv = this.databus.getTowerTechLevel(t.type);
+      const techTag = techLv > 1 ? ` 科${techLv}` : '';
+      const tipText = nextDamage !== null
+        ? `${t.cfg.shortName} Lv.${t.level}${techTag} · 攻 ${curStats.damage}→${nextDamage}`
+        : `${t.cfg.shortName} 满级${techTag} · 攻 ${curStats.damage}${t.wifiBoost ? ' (WiFi)' : ''}`;
+      ctx.font = `800 11px ${FONT_FAMILY}`;
+      ctx.fillStyle = PALETTE.INK;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(tipText, px + panelW / 2, py + 15);
+
+      const canUp = t.canUpgrade();
+      const upCost = t.getUpgradeCost(this.mods.costDiscount);
+      const upRect = { x: px + 8, y: py + 29, w: 104, h: 46 };
+      this.uiHitboxes.upgradeBtn = upRect;
+      drawJellyButton(ctx, upRect.x, upRect.y, upRect.w, upRect.h, {
+        fill: !canUp ? '#CBD5E1' : (this.gold >= upCost ? PALETTE.MINT : '#FCA5A5'),
+        label: canUp ? `升级 ${upCost}` : '已满级',
+        fontSize: 12,
+        textColor: PALETTE.INK,
+        textStrokeWidth: 0,
+        lip: 3,
+        radius: 14,
+      });
+
+      const sellVal = t.getSellValue();
+      const sellRect = { x: px + 118, y: py + 29, w: 82, h: 46 };
+      this.uiHitboxes.sellBtn = sellRect;
+      drawJellyButton(ctx, sellRect.x, sellRect.y, sellRect.w, sellRect.h, {
+        fill: PALETTE.PEACH,
+        label: `拆 +${sellVal}`,
+        fontSize: 12,
+        textColor: PALETTE.INK,
+        textStrokeWidth: 0,
+        lip: 3,
+        radius: 14,
+      });
+      ctx.restore();
+    }
+  }
+
+  renderSkillRescueModal(ctx) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(63, 46, 38, 0.62)';
+    ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+
+    const mw = 290;
+    const mh = 220;
+    const mx = (SCREEN_WIDTH - mw) / 2;
+    const my = (SCREEN_HEIGHT - mh) / 2;
+    drawCartoonCard(ctx, mx, my, mw, mh, { radius: 26, fill: PALETTE.CARD_CREAM, lip: 7, borderWidth: 3.5 });
+    const isFreeze = this.skillRescueSkill === 'freeze';
+    drawRibbonHeader(ctx, SCREEN_WIDTH / 2, my + 4, 195, 42, isFreeze ? '急冻补给救援' : '核弹补给救援', PALETTE.SKY_LIGHT);
+
+    ctx.font = `700 13px ${FONT_FAMILY}`;
+    ctx.fillStyle = PALETTE.INK;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('当前金币不够啦，看段小视频', SCREEN_WIDTH / 2, my + 78);
+    ctx.fillText(isFreeze ? '可免费释放一次全屏急冻！' : '可免费轰炸一次全屏核弹！', SCREEN_WIDTH / 2, my + 100);
+
+    const okBtn = { x: mx + 22, y: my + 130, w: mw - 44, h: 44 };
+    const cancelBtn = { x: SCREEN_WIDTH / 2 - 55, y: my + mh - 38, w: 110, h: 30 };
+    this.uiHitboxes.rescueConfirm = okBtn;
+    this.uiHitboxes.rescueCancel = cancelBtn;
+
+    drawJellyButton(ctx, okBtn.x, okBtn.y, okBtn.w, okBtn.h, {
+      fill: PALETTE.MINT,
+      icon: drawTvAdIcon,
+      label: '免费释放一次',
+      fontSize: 15,
+      lip: 4,
+    });
+    drawJellyButton(ctx, cancelBtn.x, cancelBtn.y, cancelBtn.w, cancelBtn.h, {
+      fill: PALETTE.WHITE,
+      label: '暂不需要',
+      textColor: PALETTE.INK,
+      textStrokeWidth: 0,
+      fontSize: 12,
+      lip: 2,
+    });
+    ctx.restore();
+  }
+
+  renderRelicModal(ctx) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(63, 46, 38, 0.65)';
+    ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+
+    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const mw = Math.min(354, SCREEN_WIDTH - 24);
+    const mh = hasAd ? 360 : 302;
+    const mx = (SCREEN_WIDTH - mw) / 2;
+    const my = (SCREEN_HEIGHT - mh) / 2;
+
+    drawCartoonCard(ctx, mx, my, mw, mh, {
+      radius: 26,
+      fill: PALETTE.CARD_CREAM,
+      lip: 7,
+      borderWidth: 3.5,
+    });
+    drawRibbonHeader(ctx, SCREEN_WIDTH / 2, my + 4, mw * 0.82, 42, '波间脑洞秘宝三选一', PALETTE.YELLOW);
+
+    this.uiHitboxes.relicCards = [];
+    const cw = (mw - 36) / 3;
+    const ch = 225;
+    const cy = my + 58;
+    for (let i = 0; i < this.relicChoices.length; i++) {
+      const r = this.relicChoices[i];
+      const cx = mx + 12 + i * (cw + 6);
+      const rect = { x: cx, y: cy, w: cw, h: ch, relic: r };
+      this.uiHitboxes.relicCards.push(rect);
+
+      drawCartoonCard(ctx, cx, cy, cw, ch, {
+        radius: 18,
+        fill: r.color,
+        lip: 4,
+        borderWidth: 2.8,
+      });
+
+      drawRelicIcon(ctx, r.iconId, cx + cw / 2, cy + 44, 18);
+
+      drawOutlinedText(ctx, r.title, cx + cw / 2, cy + 88, {
+        size: 13,
+        fill: PALETTE.INK,
+        stroke: PALETTE.WHITE,
+        lineWidth: 2.5,
+      });
+
+      ctx.font = `700 10.5px ${FONT_FAMILY}`;
+      ctx.fillStyle = PALETTE.INK_SOFT;
+      this.drawWrappedText(ctx, r.desc, cx + cw / 2, cy + 118, cw - 10, 16);
+
+      drawJellyButton(ctx, cx + 8, cy + ch - 42, cw - 16, 32, {
+        fill: r.accent,
+        label: '选择',
+        fontSize: 13,
+        lip: 3,
+      });
+    }
+
+    if (hasAd) {
+      const btnGap = 10;
+      const btnW = (mw - 28 - btnGap) / 2;
+      const rerollRect = { x: mx + 14, y: my + mh - 52, w: btnW, h: 36 };
+      const allRect = { x: mx + 14 + btnW + btnGap, y: my + mh - 52, w: btnW, h: 36 };
+      this.uiHitboxes.relicReroll = rerollRect;
+      this.uiHitboxes.relicAllBtn = allRect;
+      drawJellyButton(ctx, rerollRect.x, rerollRect.y, rerollRect.w, rerollRect.h, {
+        fill: PALETTE.WHITE,
+        icon: drawTvAdIcon,
+        label: '换一批',
+        fontSize: 13,
+        textColor: PALETTE.INK,
+        textStrokeWidth: 0,
+        lip: 3,
+      });
+      drawJellyButton(ctx, allRect.x, allRect.y, allRect.w, allRect.h, {
+        fill: PALETTE.YELLOW,
+        icon: drawTvAdIcon,
+        label: '全都要!',
+        fontSize: 13,
+        textColor: PALETTE.INK,
+        textStrokeWidth: 0,
+        lip: 3,
+      });
+    } else {
+      this.uiHitboxes.relicReroll = null;
+      this.uiHitboxes.relicAllBtn = null;
+    }
+    ctx.restore();
+  }
+
+  renderPauseModal(ctx) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(63, 46, 38, 0.6)';
+    ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+
+    const mw = 290;
+    const mh = 276;
+    const mx = (SCREEN_WIDTH - mw) / 2;
+    const my = (SCREEN_HEIGHT - mh) / 2;
+    drawCartoonCard(ctx, mx, my, mw, mh, { radius: 26, fill: PALETTE.CARD_CREAM, lip: 7, borderWidth: 3.5 });
+    drawRibbonHeader(ctx, SCREEN_WIDTH / 2, my + 4, 210, 42, '暂停中', PALETTE.YELLOW);
+
+    ctx.font = `800 12px ${FONT_FAMILY}`;
+    ctx.fillStyle = PALETTE.INK_SOFT;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const waveLabel = this.isEndless ? `无尽第 ${this.waveIndex} 波` : `第 ${this.waveIndex}/${this.level.waves.length} 波`;
+    ctx.fillText(`${waveLabel} · 本局已获秘宝: ${this.pickedRelics.length}`, SCREEN_WIDTH / 2, my + 60);
+
+    const r1 = { x: mx + 35, y: my + 84, w: mw - 70, h: 46 };
+    const r2 = { x: mx + 35, y: my + 144, w: mw - 70, h: 46 };
+    const r3 = { x: mx + 35, y: my + 204, w: mw - 70, h: 46 };
+    this.uiHitboxes.resumeBtn = r1;
+    this.uiHitboxes.restartBtn = r2;
+    this.uiHitboxes.homeBtn = r3;
+
+    drawJellyButton(ctx, r1.x, r1.y, r1.w, r1.h, {
+      fill: PALETTE.MINT,
+      icon: (c, cx, cy, r) => drawPlayIcon(c, cx, cy, r * 0.85, PALETTE.WHITE, 'none'),
+      label: '继续防守',
+      fontSize: 16,
+    });
+    drawJellyButton(ctx, r2.x, r2.y, r2.w, r2.h, {
+      fill: PALETTE.SKY,
+      icon: drawRefreshIcon,
+      label: '重新挑战',
+      fontSize: 16,
+    });
+    drawJellyButton(ctx, r3.x, r3.y, r3.w, r3.h, {
+      fill: PALETTE.ORANGE,
+      icon: drawHomeIcon,
+      label: '返回大厅',
+      fontSize: 16,
+    });
+    ctx.restore();
+  }
+
+  renderResultModal(ctx) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(63, 46, 38, 0.65)';
+    ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+
+    const isWin = this.resultState === 'win';
+    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const showDbl = isWin && !this.doubleClaimed && hasAd;
+    const showRevive = !isWin && !this.adUsedThisRun && hasAd;
+    const mw = Math.min(332, SCREEN_WIDTH - 28);
+    const mh = isWin ? (showDbl ? 416 : 364) : (showRevive ? 332 : 272);
+    const mx = (SCREEN_WIDTH - mw) / 2;
+    const my = (SCREEN_HEIGHT - mh) / 2;
+
+    drawCartoonCard(ctx, mx, my, mw, mh, { radius: 28, fill: PALETTE.CARD_CREAM, lip: 7, borderWidth: 3.5 });
+    const titleText = isWin
+      ? (this.rewardSummary.goldenCarrot ? '金萝卜达成！' : '防守成功！')
+      : (this.isEndless ? `无尽战绩 ${this.rewardSummary.endlessWaves} 波！` : '萝卜被啃啦！');
+    drawRibbonHeader(ctx, SCREEN_WIDTH / 2, my + 4, mw * 0.78, 44, titleText, isWin ? PALETTE.YELLOW : PALETTE.PEACH);
+
+    drawCarrotCharacter(ctx, SCREEN_WIDTH / 2, my + 92, 34, {
+      skinId: this.skin.id,
+      mood: isWin ? 'cool' : 'hurt',
+      time: this.time,
+    });
+
+    if (isWin) {
+      for (let i = 0; i < 3; i++) {
+        drawStarIcon(ctx, SCREEN_WIDTH / 2 + (i - 1) * 42, my + 154, 16, i < this.rewardSummary.stars);
+      }
+
+      drawMiniCarrotIcon(ctx, SCREEN_WIDTH / 2 - 68, my + 196, 13, this.rewardSummary.goldenCarrot ? 'gold' : false);
+      ctx.font = `800 13px ${FONT_FAMILY}`;
+      ctx.fillStyle = PALETTE.INK;
+      ctx.textAlign = 'left';
+      ctx.fillText(this.rewardSummary.goldenCarrot ? '完美无伤金萝卜' : '通关心萝卜', SCREEN_WIDTH / 2 - 48, my + 196);
+
+      drawCoinIcon(ctx, SCREEN_WIDTH / 2 - 74, my + 228, 9);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#059669';
+      ctx.font = `800 15px ${FONT_FAMILY}`;
+      const shownCoins = this.doubleClaimed ? this.rewardSummary.rewardCoins * 2 : this.rewardSummary.rewardCoins;
+      ctx.fillText(
+        `+${shownCoins} 萝卜币  ${this.rewardSummary.allClear ? '(道具全清!)' : ''}`,
+        SCREEN_WIDTH / 2 - 60,
+        my + 228
+      );
+
+      // Rewarded Double Coins button (only when rewarded ad is integrated & ready)
+      if (showDbl) {
+        const bDbl = { x: mx + 22, y: my + 258, w: mw - 44, h: 46 };
+        this.uiHitboxes.doubleBtn = bDbl;
+        drawJellyButton(ctx, bDbl.x, bDbl.y, bDbl.w, bDbl.h, {
+          fill: PALETTE.MINT,
+          icon: drawTvAdIcon,
+          label: `双倍领币 (+${this.rewardSummary.rewardCoins})`,
+          fontSize: 15,
+        });
+      }
+
+      const shareY = showDbl ? my + 310 : my + 258;
+      const shareBtn = { x: mx + 22, y: shareY, w: mw - 44, h: 34 };
+      this.uiHitboxes.shareBtn = shareBtn;
+      const canShareCoins = this.databus.canShareRewardToday && this.databus.canShareRewardToday();
+      drawJellyButton(ctx, shareBtn.x, shareBtn.y, shareBtn.w, shareBtn.h, {
+        fill: PALETTE.YELLOW_SOFT,
+        label: canShareCoins ? '炫耀战绩 (每日首次+50币)' : '炫耀战绩给好友',
+        textColor: PALETTE.INK,
+        textStrokeWidth: 0,
+        fontSize: 12,
+        lip: 3,
+      });
+
+      const bHome = { x: mx + 18, y: my + mh - 64, w: (mw - 48) / 2, h: 46 };
+      const bNext = { x: mx + 30 + (mw - 48) / 2, y: my + mh - 64, w: (mw - 48) / 2, h: 46 };
+      this.uiHitboxes.homeBtn = bHome;
+      this.uiHitboxes.nextBtn = bNext;
+
+      drawJellyButton(ctx, bHome.x, bHome.y, bHome.w, bHome.h, {
+        fill: PALETTE.WHITE,
+        icon: drawHomeIcon,
+        label: '返回大厅',
+        textColor: PALETTE.INK,
+        textStrokeWidth: 0,
+        fontSize: 15,
+      });
+      drawJellyButton(ctx, bNext.x, bNext.y, bNext.w, bNext.h, {
+        fill: PALETTE.ORANGE,
+        icon: (c, cx, cy, r) => drawPlayIcon(c, cx, cy, r * 0.85, PALETTE.WHITE, 'none'),
+        label: this.level.id < LEVEL_CONFIGS.length ? '下一关' : '再次挑战',
+        fontSize: 15,
+      });
+    } else {
+      ctx.font = `700 13px ${FONT_FAMILY}`;
+      ctx.fillStyle = PALETTE.INK_SOFT;
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        this.isEndless ? `本局已入榜！收获 +${this.rewardSummary.rewardCoins} 萝卜币` : '差一点点就守住了，再加几座塔试试！',
+        SCREEN_WIDTH / 2,
+        my + 162
+      );
+
+      if (showRevive) {
+        const bRevive = { x: mx + 26, y: my + 194, w: mw - 52, h: 46 };
+        this.uiHitboxes.reviveBtn = bRevive;
+        drawJellyButton(ctx, bRevive.x, bRevive.y, bRevive.w, bRevive.h, {
+          fill: PALETTE.MINT,
+          icon: drawTvAdIcon,
+          label: '满血复活 +180金币',
+          fontSize: 14,
+        });
+      }
+
+      const bHome = { x: mx + 18, y: my + mh - 64, w: (mw - 48) / 2, h: 46 };
+      const bRetry = { x: mx + 30 + (mw - 48) / 2, y: my + mh - 64, w: (mw - 48) / 2, h: 46 };
+      this.uiHitboxes.homeBtn = bHome;
+      this.uiHitboxes.restartBtn = bRetry;
+
+      drawJellyButton(ctx, bHome.x, bHome.y, bHome.w, bHome.h, {
+        fill: PALETTE.WHITE,
+        icon: drawHomeIcon,
+        label: '返回大厅',
+        textColor: PALETTE.INK,
+        textStrokeWidth: 0,
+        fontSize: 15,
+      });
+      drawJellyButton(ctx, bRetry.x, bRetry.y, bRetry.w, bRetry.h, {
+        fill: PALETTE.ORANGE,
+        icon: drawRefreshIcon,
+        label: '重新挑战',
+        fontSize: 15,
+      });
+    }
+
+    ctx.restore();
+  }
+
+  drawWrappedText(ctx, text, cx, startY, maxW, lineH) {
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    let line = '';
+    let y = startY;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      const test = line + ch;
+      if (ctx.measureText(test).width > maxW && line.length > 0) {
+        if ('%％，。！、)'.indexOf(ch) >= 0 || /[0-9]/.test(ch)) {
+          let cut = line.length;
+          while (cut > 1 && /[+0-9.]/.test(line[cut - 1])) cut--;
+          if (cut === line.length && line.length > 1) cut = line.length - 1;
+          if (cut > 0) {
+            const carry = line.slice(cut);
+            ctx.fillText(line.slice(0, cut), cx, y);
+            line = carry + ch;
+          } else {
+            ctx.fillText(line, cx, y);
+            line = ch;
+          }
+        } else {
+          ctx.fillText(line, cx, y);
+          line = ch;
+        }
+        y += lineH;
+      } else {
+        line = test;
+      }
+    }
+    if (line) ctx.fillText(line, cx, y);
+    ctx.restore();
+  }
+
+  handleTap(x, y) {
+    if (this.skillRescueSkill) {
+      if (this.uiHitboxes.rescueConfirm && pointInRect(x, y, this.uiHitboxes.rescueConfirm)) {
+        const sk = this.skillRescueSkill;
+        this.skillRescueSkill = null;
+        this.adManager.showRewarded(`skill_rescue_${sk}`, () => {
+          if (sk === 'freeze') {
+            this.freezeCd = 16 * this.mods.skillCooldownMult;
+            this.triggerFreezeAll(4.0, true);
+          } else {
+            this.executeNuke();
+          }
+        });
+      } else if (this.uiHitboxes.rescueCancel && pointInRect(x, y, this.uiHitboxes.rescueCancel)) {
+        this.skillRescueSkill = null;
+      }
+      return;
+    }
+
+    if (this.relicChoices) {
+      const cards = this.uiHitboxes.relicCards || [];
+      for (let i = 0; i < cards.length; i++) {
+        if (pointInRect(x, y, cards[i])) {
+          this.pickRelic(cards[i].relic);
+          return;
+        }
+      }
+      if (this.uiHitboxes.relicReroll && pointInRect(x, y, this.uiHitboxes.relicReroll)) {
+        this.adManager.showRewarded('relic_reroll', () => {
+          this.openRelicChoice();
+          this.audio.play('pop', 50);
+        });
+        return;
+      }
+      if (this.uiHitboxes.relicAllBtn && pointInRect(x, y, this.uiHitboxes.relicAllBtn)) {
+        this.adManager.showRewarded('relic_take_all', () => {
+          const all = this.relicChoices ? this.relicChoices.slice() : [];
+          for (let i = 0; i < all.length; i++) {
+            this.pickedRelics.push(all[i]);
+            all[i].apply(this.mods, this);
+          }
+          this.relicChoices = null;
+          this.waveCooldown = 1.2;
+          this.audio.play('victory', 60);
+          this.particles.showBanner('全都要! 三秘宝同时生效!', 1.8);
+        });
+      }
+      return;
+    }
+
+    if (this.paused) {
+      if (this.uiHitboxes.resumeBtn && pointInRect(x, y, this.uiHitboxes.resumeBtn)) {
+        this.paused = false;
+      } else if (this.uiHitboxes.restartBtn && pointInRect(x, y, this.uiHitboxes.restartBtn)) {
+        this.onNextLevel(this.level.id, { endless: this.isEndless });
+      } else if (this.uiHitboxes.homeBtn && pointInRect(x, y, this.uiHitboxes.homeBtn)) {
+        this.onExitHome();
+      }
+      return;
+    }
+
+    if (this.resultState) {
+      if (this.uiHitboxes.doubleBtn && pointInRect(x, y, this.uiHitboxes.doubleBtn) && !this.doubleClaimed) {
+        this.adManager.showRewarded('win_double_coins', () => {
+          this.doubleClaimed = true;
+          this.databus.addCoins(this.rewardSummary.rewardCoins);
+          this.audio.play('coin', 50);
+        });
+        return;
+      }
+      if (this.uiHitboxes.reviveBtn && pointInRect(x, y, this.uiHitboxes.reviveBtn)) {
+        this.adManager.showRewarded('battle_revive', () => {
+          this.adUsedThisRun = true;
+          this.resultState = null;
+          this.carrot.hp = this.carrot.maxHp;
+          this.gold += 180;
+          this.triggerFreezeAll(4.0, true);
+          this.particles.showBanner('满血复活！反击时刻！', 1.6);
+        });
+        return;
+      }
+      if (this.uiHitboxes.shareBtn && pointInRect(x, y, this.uiHitboxes.shareBtn)) {
+        if (typeof wx !== 'undefined' && wx.shareAppMessage) {
+          wx.shareAppMessage({
+            title: `我在《萝卜别慌！》拿下第${this.level.chapterIndex + 1}-${this.level.levelInChapter}关${this.rewardSummary.goldenCarrot ? '金萝卜' : '胜利'}，快来挑战！`,
+          });
+        }
+        if (this.databus.claimShareReward) {
+          const bonus = this.databus.claimShareReward();
+          if (bonus > 0) this.audio.play('coin', 60);
+        }
+        return;
+      }
+      if (this.uiHitboxes.nextBtn && pointInRect(x, y, this.uiHitboxes.nextBtn)) {
+        this.adManager.maybeShowInterstitial(this.level.id);
+        const nextId = this.level.id < LEVEL_CONFIGS.length ? this.level.id + 1 : this.level.id;
+        this.onNextLevel(nextId);
+        return;
+      }
+      if (this.uiHitboxes.restartBtn && pointInRect(x, y, this.uiHitboxes.restartBtn)) {
+        this.onNextLevel(this.level.id, { endless: this.isEndless });
+        return;
+      }
+      if (this.uiHitboxes.homeBtn && pointInRect(x, y, this.uiHitboxes.homeBtn)) {
+        if (this.resultState === 'win') this.adManager.maybeShowInterstitial(this.level.id);
+        this.onExitHome();
+      }
+      return;
+    }
+
+    if (this.uiHitboxes.pause && pointInRect(x, y, this.uiHitboxes.pause)) {
+      this.paused = true;
+      return;
+    }
+    if (this.uiHitboxes.speed && pointInRect(x, y, this.uiHitboxes.speed)) {
+      this.speedMult = this.speedMult === 1 ? 2 : (this.speedMult === 2 ? 3 : 1);
+      this.audio.play('pop', 50);
+      return;
+    }
+
+    if (this.uiHitboxes.skillFreeze && pointInRect(x, y, this.uiHitboxes.skillFreeze)) {
+      this.triggerFreezeAll(4.0, false);
+      return;
+    }
+    if (this.uiHitboxes.skillNuke && pointInRect(x, y, this.uiHitboxes.skillNuke)) {
+      this.triggerNukeAll();
+      return;
+    }
+    if (this.uiHitboxes.skillRage && pointInRect(x, y, this.uiHitboxes.skillRage)) {
+      this.triggerRage();
+      return;
+    }
+
+    if (this.selectedEmptyCell && this.uiHitboxes.buildOptions) {
+      for (let i = 0; i < this.uiHitboxes.buildOptions.length; i++) {
+        const opt = this.uiHitboxes.buildOptions[i];
+        if (pointInRect(x, y, opt)) {
+          const cost = this.getTowerCost(opt.towerId);
+          if (this.gold >= cost) {
+            this.gold -= cost;
+            const t = new Tower(
+              opt.towerId,
+              this.selectedEmptyCell.col,
+              this.selectedEmptyCell.row,
+              this.isWifiTile(this.selectedEmptyCell.col, this.selectedEmptyCell.row)
+            );
+            t.totalSpent = cost;
+            this.towers.push(t);
+            const p = this.gridToPx(t.col, t.row);
+            this.particles.burst(p.x, p.y, t.cfg.color, 10);
+            this.audio.play('upgrade', 50);
+            this.selectedEmptyCell = null;
+          } else {
+            this.particles.showBanner('金币不足！快拆障碍物打钱~', 1.0);
+          }
+          return;
+        }
+      }
+    }
+
+    if (this.selectedTower) {
+      if (this.uiHitboxes.upgradeBtn && pointInRect(x, y, this.uiHitboxes.upgradeBtn)) {
+        if (this.selectedTower.canUpgrade()) {
+          const cost = this.selectedTower.getUpgradeCost(this.mods.costDiscount);
+          if (this.gold >= cost) {
+            this.gold -= cost;
+            this.selectedTower.upgrade(cost);
+            const p = this.gridToPx(this.selectedTower.col, this.selectedTower.row);
+            this.particles.burst(p.x, p.y, PALETTE.YELLOW, 12);
+            this.audio.play('upgrade', 50);
+            if (!this.selectedTower.canUpgrade()) {
+              this.selectedTower = null;
+            }
+          } else {
+            this.particles.showBanner('金币不足，差一点就能升级！', 1.0);
+          }
+        }
+        return;
+      }
+      if (this.uiHitboxes.sellBtn && pointInRect(x, y, this.uiHitboxes.sellBtn)) {
+        const val = this.selectedTower.getSellValue();
+        this.gold += val;
+        const idx = this.towers.indexOf(this.selectedTower);
+        if (idx >= 0) this.towers.splice(idx, 1);
+        this.audio.play('coin', 50);
+        this.selectedTower = null;
+        return;
+      }
+    }
+
+    if (this.uiHitboxes.earlyWave && pointInRect(x, y, this.uiHitboxes.earlyWave)) {
+      this.callWaveEarly();
+      return;
+    }
+
+    if (this.uiHitboxes.airdropBtn && pointInRect(x, y, this.uiHitboxes.airdropBtn)) {
+      this.adManager.showRewarded('wave1_airdrop_lv3', () => {
+        this.triggerAirdropTower();
+      });
+      return;
+    }
+
+    if (pointInRect(x, y, this.boardRect)) {
+      this.selectedEmptyCell = null;
+      this.selectedTower = null;
+
+      for (let i = 0; i < this.enemies.length; i++) {
+        const e = this.enemies[i];
+        if (e.alive && Math.hypot(e.x - x, e.y - y) <= this.cellSize * 0.48) {
+          this.focusTarget = this.focusTarget === e ? null : e;
+          this.particles.spawnFloatingText(e.x, e.y - 20, this.focusTarget ? '集火锁定!' : '取消集火', '#EF4444', 12);
+          return;
+        }
+      }
+
+      const col = Math.floor((x - this.boardRect.x) / this.cellSize);
+      const row = Math.floor((y - this.boardRect.y) / this.cellSize);
+      if (col < 0 || col >= this.level.cols || row < 0 || row >= this.level.rows) return;
+
+      if (col === this.carrot.col && row === this.carrot.row) {
+        this.carrot.bounce = 1;
+        this.carrot.say();
+        this.audio.play('pop', 80);
+        return;
+      }
+
+      const existingTower = this.getTowerAt(col, row);
+      if (existingTower) {
+        this.selectedTower = existingTower;
+        this.audio.play('pop', 50);
+        return;
+      }
+
+      const obs = this.getObstacleAt(col, row);
+      if (obs) {
+        this.focusTarget = this.focusTarget === obs ? null : obs;
+        this.particles.spawnFloatingText(obs.px, obs.py - 18, this.focusTarget ? '优先拆除!' : '取消集火', '#EF4444', 12);
+        return;
+      }
+
+      if (!this.mapRenderer.isPathCell(col, row)) {
+        this.selectedEmptyCell = { col, row };
+        this.audio.play('pop', 50);
+      }
+      return;
+    }
+
+    this.selectedEmptyCell = null;
+    this.selectedTower = null;
+  }
+}

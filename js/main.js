@@ -1,0 +1,108 @@
+import { LEVEL_CONFIGS } from './config/levels';
+import { DPR } from './render';
+import DataBus from './core/databus';
+import NetworkClient from './core/network';
+import AdManager from './core/adManager';
+import AudioManager from './core/audio';
+import HomeScene from './scenes/homeScene';
+import StageSelectScene from './scenes/stageSelectScene';
+import BattleScene from './scenes/battleScene';
+
+const ctx = canvas.getContext('2d');
+
+export default class Main {
+  constructor() {
+    this.databus = new DataBus();
+    this.network = new NetworkClient();
+    this.adManager = new AdManager(this.databus, this.network);
+    this.audio = new AudioManager();
+    this.audio.setMuted(this.databus.save.muted);
+
+    this.scene = null;
+    this.lastTime = Date.now();
+    this.aniId = 0;
+
+    this.network.initSession(this.databus);
+    this.showHome();
+    this.bindInput();
+    this.loop();
+    GameGlobal.__gameMain = this;
+  }
+
+  showHome() {
+    this.scene = new HomeScene(
+      this.databus,
+      this.network,
+      this.adManager,
+      this.audio,
+      (chapterIdx) => this.showStages(chapterIdx),
+      () => this.startBattle(LEVEL_CONFIGS.length, { endless: true })
+    );
+  }
+
+  showStages(chapterIdx) {
+    this.scene = new StageSelectScene(
+      chapterIdx,
+      this.databus,
+      this.adManager,
+      this.audio,
+      () => this.showHome(),
+      (levelId) => this.startBattle(levelId)
+    );
+  }
+
+  startBattle(levelId, opts) {
+    if (!opts || !opts.endless) {
+      this.databus.selectedLevelId = levelId;
+    }
+    this.scene = new BattleScene(
+      levelId,
+      this.databus,
+      this.network,
+      this.adManager,
+      this.audio,
+      () => this.showHome(),
+      (nextId, nextOpts) => this.startBattle(nextId, nextOpts),
+      opts
+    );
+  }
+
+  bindInput() {
+    if (wx.showShareMenu) {
+      wx.showShareMenu({ withShareTicket: true, menus: ['shareAppMessage', 'shareTimeline'] });
+    }
+    if (wx.onShareAppMessage) {
+      wx.onShareAppMessage(() => ({
+        title: '萝卜别慌！24关摸鱼塔防+波间秘宝太上头了，快来帮我守萝卜！',
+      }));
+    }
+    wx.onTouchStart((e) => {
+      const list = (e && e.touches && e.touches.length) ? e.touches : (e && e.changedTouches);
+      if (!list || !list.length) return;
+      const touch = list[0];
+      const tx = touch.clientX !== undefined ? touch.clientX : (touch.pageX !== undefined ? touch.pageX : touch.x);
+      const ty = touch.clientY !== undefined ? touch.clientY : (touch.pageY !== undefined ? touch.pageY : touch.y);
+      if (tx === undefined || ty === undefined) return;
+      if (this.scene && this.scene.handleTap) {
+        this.scene.handleTap(tx, ty);
+      }
+    });
+  }
+
+  loop() {
+    const now = Date.now();
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
+    this.lastTime = now;
+
+    if (this.scene && this.scene.update) {
+      this.scene.update(dt);
+    }
+
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    if (this.scene && this.scene.render) {
+      this.scene.render(ctx);
+    }
+
+    this.aniId = requestAnimationFrame(this.loop.bind(this));
+  }
+}

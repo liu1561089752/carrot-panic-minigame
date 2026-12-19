@@ -1,0 +1,95 @@
+export const PALETTE = {
+  INK: '#3F2E26',
+  INK_SOFT: '#584237',
+  CREAM: '#FDF9E9',
+  CARD_CREAM: '#FFFBEB',
+  WHITE: '#FFFFFF',
+
+  ORANGE: '#F97316',
+  ORANGE_LIGHT: '#FB923C',
+  ORANGE_DARK: '#C2410C',
+  PEACH: '#FFDBCA',
+
+  MINT: '#34D399',
+  MINT_LIGHT: '#64F9BC',
+  MINT_DARK: '#059669',
+  MINT_BG: '#D1FAE5',
+
+  SKY: '#38BDF8',
+  SKY_LIGHT: '#C4E7FF',
+  SKY_DARK: '#0284C7',
+
+  YELLOW: '#FDE047',
+  YELLOW_SOFT: '#FEF08A',
+  YELLOW_DARK: '#CA8A04',
+
+  PINK: '#F472B6',
+  PINK_LIGHT: '#FCE7F3',
+  PURPLE: '#A78BFA',
+  PURPLE_LIGHT: '#EDE9FE',
+  RED: '#EF4444',
+  RED_LIGHT: '#FEE2E2',
+};
+
+export const CHAPTER_THEMES = {
+  meadow: {
+    id: 'meadow',
+    name: '绿野摸鱼村',
+    subtitle: '新手村 · 盲盒清障轻松上手',
+    cardBg: '#64F9BC',
+    accent: '#059669',
+    bgTop: '#D9FBE2',
+    bgBottom: '#B5F3C7',
+    grassA: '#9EEB9D',
+    grassB: '#8DE08D',
+    pathFill: '#F4E3C1',
+    pathBorder: '#C7A97B',
+    pathPebble: '#E5CFA5',
+  },
+  dessert: {
+    id: 'dessert',
+    name: '蜜糖甜品街',
+    subtitle: '甜食怪出没 · 虫洞与炸药桶',
+    cardBg: '#FFDBCA',
+    accent: '#F97316',
+    bgTop: '#FFE9DC',
+    bgBottom: '#FFD2BD',
+    grassA: '#FFD9DF',
+    grassB: '#FFC9D2',
+    pathFill: '#FFF4D6',
+    pathBorder: '#E5A97C',
+    pathPebble: '#FCE3B4',
+  },
+  cyber: {
+    id: 'cyber',
+    name: '赛博星夜城',
+    subtitle: '高能星夜 · WiFi超频战魔王',
+    cardBg: '#C4E7FF',
+    accent: '#0284C7',
+    bgTop: '#E2E8FF',
+    bgBottom: '#C7D5FF',
+    grassA: '#A5B4FC',
+    grassB: '#93A5F8',
+    pathFill: '#E0F2FE',
+    pathBorder: '#64748B',
+    pathPebble: '#BAE6FD',
+  },
+  ocean: {
+    id: 'ocean',
+    name: '海底摸鱼馆',
+    subtitle: '深海秘境 · 冰罐珊瑚战章鱼王',
+    cardBg: '#A7F3D0',
+    accent: '#0D9488',
+    bgTop: '#CCFBF1',
+    bgBottom: '#99F6E4',
+    grassA: '#7DD3FC',
+    grassB: '#67C8F5',
+    pathFill: '#FEF3C7',
+    pathBorder: '#D97706',
+    pathPebble: '#FDE68A',
+  },
+};
+
+export const CHAPTER_IDS = ['meadow', 'dessert', 'cyber', 'ocean'];
+
+export const FONT_FAMILY = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';

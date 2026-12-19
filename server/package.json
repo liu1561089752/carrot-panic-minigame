@@ -1,0 +1,12 @@
+{
+  "name": "carrot-td-server",
+  "version": "1.0.0",
+  "description": "Standalone lightweight Node.js backend for Carrot TD WeChat Mini Game (no CloudBase).",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

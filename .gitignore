@@ -1,0 +1,8 @@
+node_modules/
+server/data.json
+server/data.json.tmp
+project.private.config.json
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
