@@ -92,6 +92,9 @@ export default class DataBus {
 
   mergeServerUser(user) {
     if (!user) return;
+    if (user.openId && user.openId !== this.save.openId) {
+      this.save.openId = user.openId;
+    }
     if (typeof user.endlessBest === 'number') {
       this.save.endlessBest = Math.max(this.save.endlessBest || 0, user.endlessBest);
     }

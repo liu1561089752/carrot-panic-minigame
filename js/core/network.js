@@ -51,6 +51,19 @@ export default class NetworkClient {
     });
   }
 
+  getWxLoginCode() {
+    return new Promise((resolve) => {
+      if (typeof wx === 'undefined' || !wx.login) {
+        resolve('');
+        return;
+      }
+      wx.login({
+        success: (res) => resolve((res && res.code) ? res.code : ''),
+        fail: () => resolve(''),
+      });
+    });
+  }
+
   initSession(databus) {
     return this.request('GET', '/api/config').then((cfgRes) => {
       if (cfgRes && cfgRes.ok) {
@@ -60,12 +73,13 @@ export default class NetworkClient {
         if (cfgRes.notice) this.notice = cfgRes.notice;
         if (cfgRes.weeklyBuff) this.weeklyBuff = cfgRes.weeklyBuff;
       }
-      return this.request('POST', '/api/login', {
-        openId: databus.save.openId,
-        nickname: databus.save.nickname,
-        skin: databus.save.equippedSkin,
-      });
-    }).then((loginRes) => {
+      return this.getWxLoginCode();
+    }).then((code) => this.request('POST', '/api/login', {
+      code,
+      openId: databus.save.openId,
+      nickname: databus.save.nickname,
+      skin: databus.save.equippedSkin,
+    })).then((loginRes) => {
       if (loginRes && loginRes.ok && loginRes.user) {
         if (loginRes.token) this.sessionToken = loginRes.token;
         databus.mergeServerUser(loginRes.user);

@@ -1,10 +1,37 @@
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+function loadEnvFile() {
+  const envPath = path.join(__dirname, '.env');
+  if (!fs.existsSync(envPath)) return;
+  try {
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim();
+      const val = line.slice(eq + 1).trim();
+      if (key && process.env[key] === undefined) {
+        process.env[key] = val;
+      }
+    }
+  } catch (e) {
+    // ignore malformed .env
+  }
+}
+
+loadEnvFile();
+
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 const DATA_FILE = path.join(__dirname, 'data.json');
+const WX_APP_ID = process.env.WX_APP_ID || '';
+const WX_APP_SECRET = process.env.WX_APP_SECRET || '';
+const ALLOW_DEV_GUEST = process.env.ALLOW_DEV_GUEST === 'true';
 const TOKEN_SECRET = process.env.TOKEN_SECRET || crypto.randomBytes(24).toString('hex');
 const MAX_USERS = 10000;
 const RATE_LIMIT_WINDOW_MS = 60000;
@@ -12,6 +39,13 @@ const RATE_LIMIT_MAX_REQ = 90;
 
 const ipBuckets = new Map();
 const activeRunTokens = new Map();
+
+function getWeekKey() {
+  const d = new Date();
+  const first = new Date(d.getFullYear(), 0, 1);
+  const week = Math.ceil((((d - first) / 86400000) + first.getDay() + 1) / 7);
+  return `${d.getFullYear()}-W${week}`;
+}
 
 function loadData() {
   try {
@@ -21,12 +55,13 @@ function loadData() {
   } catch (e) {
     // fallback to default
   }
+  const curWeek = getWeekKey();
   return {
     users: {
-      seed_1: { openId: 'seed_1', nickname: '萝卜队长(示例)', skin: 'rich', stars: 68, goldenCarrots: 21, endlessBest: 32, score: 49000, isSeed: true, updatedAt: Date.now() },
-      seed_2: { openId: 'seed_2', nickname: '摸鱼阿波(示例)', skin: 'cool', stars: 54, goldenCarrots: 16, endlessBest: 24, score: 37800, isSeed: true, updatedAt: Date.now() },
-      seed_3: { openId: 'seed_3', nickname: '宇航脆波(示例)', skin: 'astronaut', stars: 39, goldenCarrots: 11, endlessBest: 17, score: 26800, isSeed: true, updatedAt: Date.now() },
-      seed_4: { openId: 'seed_4', nickname: '拆迁办(示例)', skin: 'classic', stars: 21, goldenCarrots: 6, endlessBest: 12, score: 15900, isSeed: true, updatedAt: Date.now() },
+      seed_1: { openId: 'seed_1', nickname: '萝卜队长(示例)', skin: 'rich', stars: 68, goldenCarrots: 21, endlessBest: 32, weeklyEndlessBest: 32, weekKey: curWeek, score: 49000, isSeed: true, updatedAt: Date.now() },
+      seed_2: { openId: 'seed_2', nickname: '摸鱼阿波(示例)', skin: 'cool', stars: 54, goldenCarrots: 16, endlessBest: 24, weeklyEndlessBest: 24, weekKey: curWeek, score: 37800, isSeed: true, updatedAt: Date.now() },
+      seed_3: { openId: 'seed_3', nickname: '宇航脆波(示例)', skin: 'astronaut', stars: 39, goldenCarrots: 11, endlessBest: 17, weeklyEndlessBest: 17, weekKey: curWeek, score: 26800, isSeed: true, updatedAt: Date.now() },
+      seed_4: { openId: 'seed_4', nickname: '拆迁办(示例)', skin: 'classic', stars: 21, goldenCarrots: 6, endlessBest: 12, weeklyEndlessBest: 12, weekKey: curWeek, score: 15900, isSeed: true, updatedAt: Date.now() },
     },
     adEvents: [],
   };
@@ -89,6 +124,50 @@ function checkRateLimit(ip) {
   return rec.count <= RATE_LIMIT_MAX_REQ;
 }
 
+function code2Session(code) {
+  return new Promise((resolve) => {
+    if (!WX_APP_ID || !WX_APP_SECRET || !code) {
+      resolve({ ok: false, error: 'missing credentials or code' });
+      return;
+    }
+    const url =
+      `https://api.weixin.qq.com/sns/jscode2session?appid=${encodeURIComponent(WX_APP_ID)}` +
+      `&secret=${encodeURIComponent(WX_APP_SECRET)}` +
+      `&js_code=${encodeURIComponent(code)}` +
+      '&grant_type=authorization_code';
+    const req = https.get(url, { timeout: 3500 }, (resp) => {
+      let body = '';
+      resp.on('data', (chunk) => { body += chunk; });
+      resp.on('end', () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          if (parsed && parsed.openid) {
+            resolve({ ok: true, openid: String(parsed.openid) });
+          } else {
+            resolve({ ok: false, errcode: parsed.errcode || -1, errmsg: parsed.errmsg || 'invalid code' });
+          }
+        } catch (e) {
+          resolve({ ok: false, error: 'bad json from wechat' });
+        }
+      });
+    });
+    req.on('error', () => resolve({ ok: false, error: 'wechat network error' }));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, error: 'wechat timeout' });
+    });
+  });
+}
+
+function ensureWeeklyRollover(user, curWeek) {
+  if (!user || user.isSeed) return;
+  if (user.weekKey !== curWeek) {
+    user.weekKey = curWeek;
+    user.weeklyEndlessBest = 0;
+    user.score = (user.stars || 0) * 300 + (user.goldenCarrots || 0) * 600;
+  }
+}
+
 function sendJson(res, status, payload) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -133,13 +212,6 @@ function getTodayStr() {
   return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
 }
 
-function getWeekKey() {
-  const d = new Date();
-  const first = new Date(d.getFullYear(), 0, 1);
-  const week = Math.ceil((((d - first) / 86400000) + first.getDay() + 1) / 7);
-  return `${d.getFullYear()}-W${week}`;
-}
-
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     sendJson(res, 204, {});
@@ -154,15 +226,16 @@ const server = http.createServer(async (req, res) => {
 
   const urlObj = new URL(req.url, `http://localhost:${PORT}`);
   const pathname = urlObj.pathname;
+  const curWeek = getWeekKey();
 
   if (req.method === 'GET' && pathname === '/api/config') {
-    const week = getWeekKey();
     sendJson(res, 200, {
       ok: true,
       serverTime: Date.now(),
-      seasonName: `${week} 摸鱼周赛`,
-      notice: '24关全4章已上线！周赛无尽冲榜火热开启~',
-      weeklyBuff: { id: `week_${week}`, title: '本周词缀: 全塔攻速+15% / 开局+80G', fireRateMult: 1.15, bonusGold: 80 },
+      wechatAuthEnabled: Boolean(WX_APP_ID && WX_APP_SECRET),
+      seasonName: `${curWeek} 摸鱼周赛`,
+      notice: '24关全4章已上线！周赛无尽冲榜每周刷新~',
+      weeklyBuff: { id: `week_${curWeek}`, title: '本周词缀: 全塔攻速+15% / 开局+80G', fireRateMult: 1.15, bonusGold: 80 },
       adPolicy: {
         interstitialCooldownSec: 120,
         minLevelForInterstitial: 2,
@@ -176,7 +249,27 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && pathname === '/api/login') {
     const body = await readBody(req);
-    const openId = String(body.openId || body.deviceId || `guest_${Date.now()}`).trim().slice(0, 64);
+    const hasWxSecret = Boolean(WX_APP_ID && WX_APP_SECRET);
+    let openId = '';
+
+    if (hasWxSecret) {
+      if (body.code) {
+        const wxRes = await code2Session(String(body.code).trim());
+        if (!wxRes.ok || !wxRes.openid) {
+          sendJson(res, 401, { ok: false, error: 'wechat code2Session failed', errcode: wxRes.errcode });
+          return;
+        }
+        openId = wxRes.openid;
+      } else if (ALLOW_DEV_GUEST && body.openId) {
+        openId = String(body.openId).trim().slice(0, 64);
+      } else {
+        sendJson(res, 401, { ok: false, error: 'missing wx.login code' });
+        return;
+      }
+    } else {
+      openId = String(body.openId || body.deviceId || `guest_${Date.now()}`).trim().slice(0, 64);
+    }
+
     const nickname = String(body.nickname || '小萝卜玩家').trim().slice(0, 20) || '小萝卜玩家';
     if (!db.users[openId]) {
       if (Object.keys(db.users).length >= MAX_USERS) {
@@ -190,18 +283,23 @@ const server = http.createServer(async (req, res) => {
         stars: 0,
         goldenCarrots: 0,
         endlessBest: 0,
+        weeklyEndlessBest: 0,
+        weekKey: curWeek,
         score: 0,
         lastCheckinDate: '',
         checkinStreak: 0,
         updatedAt: Date.now(),
       };
       scheduleSave();
-    } else if (body.nickname) {
-      db.users[openId].nickname = nickname;
+    } else {
+      ensureWeeklyRollover(db.users[openId], curWeek);
+      if (body.nickname) {
+        db.users[openId].nickname = nickname;
+      }
       scheduleSave();
     }
     const token = signToken(openId);
-    sendJson(res, 200, { ok: true, token, user: db.users[openId] });
+    sendJson(res, 200, { ok: true, token, verified: hasWxSecret && Boolean(body.code), user: db.users[openId] });
     return;
   }
 
@@ -230,6 +328,8 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const prev = db.users[openId];
+    ensureWeeklyRollover(prev, curWeek);
+
     const reqStars = clampInt(body.stars, 0, 72);
     const maxStepStars = Math.min(72, (prev.stars || 0) + 18);
     const stars = Math.max(prev.stars || 0, Math.min(reqStars, maxStepStars));
@@ -237,20 +337,19 @@ const server = http.createServer(async (req, res) => {
     const goldenCarrots = Math.max(prev.goldenCarrots || 0, Math.min(reqGolden, Math.floor(stars / 3)));
 
     let endlessBest = prev.endlessBest || 0;
+    let weeklyEndlessBest = prev.weeklyEndlessBest || 0;
     const reqEndless = clampInt(body.endlessBest, 0, 500);
-    if (reqEndless > endlessBest) {
+    if (reqEndless > weeklyEndlessBest || reqEndless > endlessBest) {
       const runInfo = body.endlessRunToken ? activeRunTokens.get(body.endlessRunToken) : null;
       if (runInfo && runInfo.openId === openId) {
-        const cappedStep = Math.min(reqEndless, endlessBest + 60);
-        endlessBest = cappedStep;
+        const cappedWeekly = Math.min(reqEndless, weeklyEndlessBest + 60);
+        weeklyEndlessBest = Math.max(weeklyEndlessBest, cappedWeekly);
+        endlessBest = Math.max(endlessBest, weeklyEndlessBest);
         activeRunTokens.delete(body.endlessRunToken);
       }
     }
 
-    const score = Math.max(
-      prev.score || 0,
-      stars * 300 + goldenCarrots * 600 + endlessBest * 500
-    );
+    const score = stars * 300 + goldenCarrots * 600 + weeklyEndlessBest * 500;
     const safeTech = Object.assign({}, prev.towerTech || {});
     if (body.towerTech && typeof body.towerTech === 'object') {
       const allowedT = ['bottle', 'sun', 'lemon', 'windmill', 'tesla', 'rocket'];
@@ -275,6 +374,8 @@ const server = http.createServer(async (req, res) => {
       stars,
       goldenCarrots,
       endlessBest,
+      weeklyEndlessBest,
+      weekKey: curWeek,
       towerTech: safeTech,
       unlockedSkins: Array.from(skinSet),
       coins: clampInt(body.coins !== undefined ? body.coins : (prev.coins || 0), 0, 999999),
@@ -312,7 +413,11 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && pathname === '/api/leaderboard') {
     const openId = urlObj.searchParams.get('openId') || '';
-    const sorted = Object.values(db.users).sort((a, b) => (b.score || 0) - (a.score || 0));
+    const allUsers = Object.values(db.users);
+    for (let i = 0; i < allUsers.length; i++) {
+      ensureWeeklyRollover(allUsers[i], curWeek);
+    }
+    const sorted = allUsers.sort((a, b) => (b.score || 0) - (a.score || 0));
     const list = sorted.slice(0, 20).map((u, idx) => ({
       rank: idx + 1,
       openId: u.openId,
@@ -320,11 +425,11 @@ const server = http.createServer(async (req, res) => {
       skin: u.skin || 'classic',
       stars: u.stars || 0,
       goldenCarrots: u.goldenCarrots || 0,
-      endlessBest: u.endlessBest || 0,
+      endlessBest: u.weeklyEndlessBest !== undefined ? u.weeklyEndlessBest : (u.endlessBest || 0),
       score: u.score || 0,
     }));
     const fullRank = sorted.findIndex((x) => x.openId === openId) + 1;
-    sendJson(res, 200, { ok: true, list, myRank: fullRank || null });
+    sendJson(res, 200, { ok: true, weekKey: curWeek, list, myRank: fullRank || null });
     return;
   }
 
@@ -353,5 +458,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`Carrot TD Node server listening on http://127.0.0.1:${PORT}`);
+  console.log(`Carrot TD Node server listening on http://127.0.0.1:${PORT} (wxAuth=${Boolean(WX_APP_ID && WX_APP_SECRET)})`);
 });

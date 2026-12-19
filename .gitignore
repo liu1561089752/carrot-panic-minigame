@@ -1,6 +1,12 @@
 node_modules/
 server/data.json
 server/data.json.tmp
+.env
+.env.*
+server/.env
+server/.env.*
+!.env.example
+!server/.env.example
 project.private.config.json
 .DS_Store
 Thumbs.db
