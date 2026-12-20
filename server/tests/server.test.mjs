@@ -545,9 +545,63 @@ test('ad intents are user-bound, supersedable, expiring, and daily-limited', asy
       const r = await createAdIntent(ctx, tokenC, 'daily_checkin_3x', `intent-c-${i}`);
       assert.equal(r.status, 200, `intent ${i} should be allowed: ${JSON.stringify(r.data)}`);
     }
-    const overLimit = await createAdIntent(ctx, tokenC, 'daily_checkin_3x', 'intent-c-6');
-    assert.equal(overLimit.status, 429);
-    assert.equal(overLimit.data.code, 'AD_INTENT_DAILY_LIMIT');
+    const overRate = await createAdIntent(ctx, tokenC, 'daily_checkin_3x', 'intent-c-6');
+    assert.equal(overRate.status, 429);
+    assert.equal(overRate.data.code, 'AD_INTENT_RATE_LIMIT');
+    assert.equal(overRate.data.layer, 'minute', 'failed/cancelled intents may hit transient create rate, not daily reward quota');
+
+    // Failed load / show error / user cancel must not consume the real daily reward.
+    const tokenD = await loginAs(ctx, 'ad_intent_user_d', '广告丁');
+    const d1 = await createAdIntent(ctx, tokenD, 'daily_checkin_3x', 'intent-d-1');
+    assert.equal(d1.status, 200);
+    const cancelLoadFail = await post(ctx, '/api/ad/intent/cancel', tokenD, {
+      intentId: d1.data.intentId,
+      reason: 'load_fail',
+    });
+    assert.equal(cancelLoadFail.status, 200);
+    assert.equal(cancelLoadFail.data.status, 'cancelled');
+    const canceledSsv = await ssvReward(
+      ctx,
+      ssvPayload(d1.data.intentId, 'ad_intent_user_d', 'daily_checkin_3x', 'txn-cancelled')
+    );
+    assert.deepEqual(canceledSsv.data, { is_valid: false });
+    assert.equal((await getProfile(ctx, tokenD)).coins, 320);
+
+    const d2 = await createAdIntent(ctx, tokenD, 'daily_checkin_3x', 'intent-d-2');
+    assert.equal(d2.status, 200, 'a failed/cancelled intent must not have consumed the daily reward');
+    const cancelShowFail = await post(ctx, '/api/ad/intent/cancel', tokenD, {
+      intentId: d2.data.intentId,
+      reason: 'show_error',
+    });
+    assert.equal(cancelShowFail.data.status, 'cancelled');
+    const cancelReplay = await post(ctx, '/api/ad/intent/cancel', tokenD, {
+      intentId: d2.data.intentId,
+      reason: 'user_cancel',
+    });
+    assert.equal(cancelReplay.status, 200, 'cancel is idempotent');
+    assert.equal(cancelReplay.data.cancelled, false);
+
+    const d3 = await createAdIntent(ctx, tokenD, 'daily_checkin_3x', 'intent-d-3');
+    assert.equal(d3.status, 200);
+    const d3Accepted = await ssvReward(
+      ctx,
+      ssvPayload(d3.data.intentId, 'ad_intent_user_d', 'daily_checkin_3x', 'txn-d3-valid')
+    );
+    assert.deepEqual(d3Accepted.data, { is_valid: true });
+    assert.equal((await getProfile(ctx, tokenD)).coins, 620);
+    const cancelCompleted = await post(ctx, '/api/ad/intent/cancel', tokenD, {
+      intentId: d3.data.intentId,
+      reason: 'user_cancel',
+    });
+    assert.equal(cancelCompleted.status, 409);
+    assert.equal(cancelCompleted.data.code, 'AD_INTENT_ALREADY_COMPLETED');
+    const afterReward = await createAdIntent(ctx, tokenD, 'daily_checkin_3x', 'intent-d-4');
+    assert.equal(afterReward.status, 429);
+    assert.equal(afterReward.data.code, 'AD_REWARD_ALREADY_GRANTED');
+    ctx.server.flushSaveSync();
+    const persisted = JSON.parse(fs.readFileSync(ctx.file, 'utf8'));
+    assert.equal(persisted.users.ad_intent_user_d.adRewardCounts.daily_checkin_3x, 1,
+      'daily reward counter increments only after verified SSV success');
   } finally {
     await ctx.cleanup();
   }

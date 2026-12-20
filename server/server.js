@@ -49,9 +49,27 @@ const MAX_RUNS = 2000;
 const MAX_TOWER_TECH = 8;
 const TOWER_IDS = ['bottle', 'sun', 'lemon', 'windmill', 'tesla', 'rocket'];
 const SSV_PLACEMENTS = new Set(['daily_checkin_3x', 'win_double_coins']);
-const AD_INTENT_DAILY_LIMITS = {
-  daily_checkin_3x: 5,
+const AD_REWARD_DAILY_LIMITS = {
+  // Real rewards are counted only after a verified SSV callback commits.
+  daily_checkin_3x: 1,
   win_double_coins: 30,
+};
+const AD_INTENT_CREATE_RATE_LIMITS = {
+  // Transient abuse guard for creating intents (includes failed/cancelled attempts).
+  daily_checkin_3x: { perMinute: 5, perHour: 20 },
+  win_double_coins: { perMinute: 20, perHour: 80 },
+};
+const AD_INTENT_CANCEL_REASONS = new Set([
+  'load_fail',
+  'show_error',
+  'user_cancel',
+  'user_skipped',
+  'timeout',
+  'preflight_fail',
+]);
+const AD_INTENT_RATE_WINDOW_MS = {
+  minute: 60 * 1000,
+  hour: 60 * 60 * 1000,
 };
 
 const SKIN_COSTS = {
@@ -234,6 +252,8 @@ function createUserRecord(openId, nickname, curWeek) {
     lastCheckinDate: '',
     lastAdCheckinDate: '',
     checkinStreak: 0,
+    adRewardDate: '',
+    adRewardCounts: {},
     firstSeenDate: getTodayStr(),
     seenDates: [getTodayStr()],
     endlessRewardDate: '',
@@ -314,6 +334,10 @@ function normalizeUserRecord(user, curWeek) {
   if (!Array.isArray(user.ledger)) user.ledger = [];
   if (typeof user.lastCheckinDate !== 'string') user.lastCheckinDate = '';
   if (typeof user.lastAdCheckinDate !== 'string') user.lastAdCheckinDate = '';
+  if (typeof user.adRewardDate !== 'string') user.adRewardDate = '';
+  if (!user.adRewardCounts || typeof user.adRewardCounts !== 'object' || Array.isArray(user.adRewardCounts)) {
+    user.adRewardCounts = {};
+  }
   if (typeof user.firstSeenDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(user.firstSeenDate)) {
     user.firstSeenDate = getTodayStr();
   }
@@ -914,6 +938,47 @@ function createAppServer(options) {
     rec[bucket][k] = (Number(rec[bucket][k]) || 0) + delta;
   }
 
+  function getAdRewardDailyCount(user, placement, day) {
+    if (!user || user.adRewardDate !== day) return 0;
+    const counts = user.adRewardCounts && typeof user.adRewardCounts === 'object' ? user.adRewardCounts : {};
+    return Math.max(0, Math.floor(Number(counts[placement]) || 0));
+  }
+
+  function recordAdReward(user, placement, day) {
+    if (!user) return 0;
+    if (user.adRewardDate !== day) {
+      user.adRewardDate = day;
+      user.adRewardCounts = {};
+    }
+    if (!user.adRewardCounts || typeof user.adRewardCounts !== 'object') user.adRewardCounts = {};
+    const current = Math.max(0, Math.floor(Number(user.adRewardCounts[placement]) || 0));
+    user.adRewardCounts[placement] = current + 1;
+    return user.adRewardCounts[placement];
+  }
+
+  function getAdIntentCreateRate(user, placement, now) {
+    const limits = AD_INTENT_CREATE_RATE_LIMITS[placement] || { perMinute: 1, perHour: 1 };
+    let perMinute = 0;
+    let perHour = 0;
+    if (db.adIntents && typeof db.adIntents === 'object') {
+      const keys = Object.keys(db.adIntents);
+      for (let i = 0; i < keys.length; i++) {
+        const it = db.adIntents[keys[i]];
+        if (!it || it.openId !== user.openId || it.placement !== placement) continue;
+        const age = now - (Number(it.createdAt) || 0);
+        if (age >= 0 && age <= AD_INTENT_RATE_WINDOW_MS.minute) perMinute += 1;
+        if (age >= 0 && age <= AD_INTENT_RATE_WINDOW_MS.hour) perHour += 1;
+      }
+    }
+    if (perMinute >= limits.perMinute) {
+      return { limited: true, layer: 'minute', retryAfterMs: AD_INTENT_RATE_WINDOW_MS.minute, perMinute, perHour, limits };
+    }
+    if (perHour >= limits.perHour) {
+      return { limited: true, layer: 'hour', retryAfterMs: AD_INTENT_RATE_WINDOW_MS.hour, perMinute, perHour, limits };
+    }
+    return { limited: false, perMinute, perHour, limits };
+  }
+
   /**
    * Pay down confirmed-but-unpaid endless rewards (from daily-cap overflow) on
    * later launches/profile reads, up to each day's cap. No replay required.
@@ -1236,6 +1301,7 @@ function createAppServer(options) {
       const rewardDay = getTodayStr(now);
       bumpMetric(rewardDay, 'ssvRewards', placement, 1);
       bumpMetric(rewardDay, 'ssvCoins', placement, grantedCoins);
+      recordAdReward(user, placement, rewardDay);
 
       intent.status = 'completed';
       intent.completedAt = now;
@@ -1506,21 +1572,43 @@ function createAppServer(options) {
         return;
       }
 
+      const rewardLimit = AD_REWARD_DAILY_LIMITS[placement] || 1;
+      const rewardedToday = getAdRewardDailyCount(user, placement, today);
+      if (rewardedToday >= rewardLimit) {
+        sendJson(res, 429, {
+          ok: false,
+          code: 'AD_REWARD_DAILY_LIMIT',
+          error: 'daily ad reward limit reached',
+          rewardedToday,
+          rewardLimit,
+        });
+        return;
+      }
+      const createRate = getAdIntentCreateRate(user, placement, now);
+      if (createRate.limited) {
+        logRiskEvent('ad_intent_rate_limit', auth.openId, {
+          placement,
+          layer: createRate.layer,
+          perMinute: createRate.perMinute,
+          perHour: createRate.perHour,
+        });
+        sendJson(res, 429, {
+          ok: false,
+          code: 'AD_INTENT_RATE_LIMIT',
+          error: 'too many ad intents, please retry later',
+          layer: createRate.layer,
+          retryAfterMs: createRate.retryAfterMs,
+        });
+        return;
+      }
+
       if (!db.adIntents || typeof db.adIntents !== 'object') db.adIntents = {};
       const existingKeys = Object.keys(db.adIntents);
-      let dailyCount = 0;
       const activeIntents = [];
       for (let i = 0; i < existingKeys.length; i++) {
         const it = db.adIntents[existingKeys[i]];
         if (!it || it.openId !== auth.openId || it.placement !== placement) continue;
-        if (it.createdDay === today) dailyCount += 1;
         if (it.status === 'pending') activeIntents.push(it);
-      }
-      const dailyLimit = AD_INTENT_DAILY_LIMITS[placement] || 1;
-      if (dailyCount >= dailyLimit) {
-        logRiskEvent('ad_intent_daily_limit', auth.openId, { placement, dailyCount });
-        sendJson(res, 429, { ok: false, code: 'AD_INTENT_DAILY_LIMIT', error: 'daily ad intent limit reached' });
-        return;
       }
 
       let winToken = '';
@@ -1577,6 +1665,51 @@ function createAppServer(options) {
       bumpMetric(today, 'adIntents', placement, 1);
       scheduleSave();
       sendJson(res, 200, reply);
+      return;
+    }
+
+    if (pathname === '/api/ad/intent/cancel') {
+      const intentId = typeof body.intentId === 'string' ? body.intentId.trim() : '';
+      if (!intentId) {
+        sendJson(res, 400, { ok: false, code: 'AD_INTENT_REQUIRED', error: 'intentId is required' });
+        return;
+      }
+      const intent = db.adIntents ? db.adIntents[intentId] : null;
+      if (!intent) {
+        sendJson(res, 400, { ok: false, code: 'AD_INTENT_INVALID', error: 'invalid ad intent' });
+        return;
+      }
+      if (intent.openId !== auth.openId) {
+        logRiskEvent('ad_intent_cancel_cross_user', auth.openId, {});
+        sendJson(res, 403, { ok: false, code: 'AD_INTENT_FORBIDDEN', error: 'ad intent belongs to another user' });
+        return;
+      }
+      if (intent.status === 'completed') {
+        sendJson(res, 409, { ok: false, code: 'AD_INTENT_ALREADY_COMPLETED', error: 'ad intent already completed' });
+        return;
+      }
+      const now = Date.now();
+      let changed = false;
+      if (intent.status === 'pending') {
+        if (now > intent.expiresAt) {
+          intent.status = 'expired';
+          intent.expiredAt = now;
+        } else {
+          const rawReason = String(body.reason || '').trim();
+          intent.status = 'cancelled';
+          intent.cancelReason = AD_INTENT_CANCEL_REASONS.has(rawReason) ? rawReason : 'user_cancel';
+          intent.cancelledAt = now;
+          intent.cancelRequestId = normalizeRequestId(body.requestId) || '';
+        }
+        changed = true;
+      }
+      if (changed) scheduleSave();
+      sendJson(res, 200, {
+        ok: true,
+        intentId,
+        status: intent.status,
+        cancelled: changed && intent.status === 'cancelled',
+      });
       return;
     }
 
