@@ -743,6 +743,9 @@ function createAppServer(options) {
   const allowDevGuest = !isProd && env.ALLOW_DEV_GUEST === 'true';
   const tokenSecret = env.TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
   const dataFile = opts.dataFile || path.join(__dirname, 'data.json');
+  // Optional test/fault-injection hook, invoked after fsync and before the atomic rename.
+  // Throwing here must leave the previous data file untouched; SSV rolls memory back.
+  const beforeCommit = typeof opts.beforeCommit === 'function' ? opts.beforeCommit : null;
   const wxSessionFn = opts.code2Session || defaultCode2Session;
   const pickMs = (value, fallback) => (
     value !== undefined && Number.isFinite(Number(value)) && Number(value) >= 0
@@ -940,14 +943,30 @@ function createAppServer(options) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
+    const tmpFile = `${dataFile}.tmp`;
     try {
       const dir = path.dirname(dataFile);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      const tmpFile = `${dataFile}.tmp`;
-      fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf8');
+      // Serialize first so a serialization failure never truncates the existing file.
+      const serialized = JSON.stringify(db, null, 2);
+      const fd = fs.openSync(tmpFile, 'w');
+      try {
+        fs.writeFileSync(fd, serialized, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (beforeCommit) beforeCommit({ dataFile, tmpFile });
+      // Rename is the atomic commit point. Nothing that can throw runs after it.
       fs.renameSync(tmpFile, dataFile);
+      return true;
     } catch (e) {
-      console.error('[CarrotTD] save error:', e.message);
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch (cleanupErr) {
+        // Preserve the original persistence error below.
+      }
+      throw e;
     }
   }
 
@@ -955,7 +974,11 @@ function createAppServer(options) {
     if (saveTimer) return;
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      flushSaveSync();
+      try {
+        flushSaveSync();
+      } catch (e) {
+        console.error('[CarrotTD] scheduled save error:', e && e.message ? e.message : e);
+      }
     }, 300);
     if (saveTimer.unref) saveTimer.unref();
   }
@@ -1150,8 +1173,7 @@ function createAppServer(options) {
     }
     normalizeUserRecord(user, getWeekKey(now));
 
-    let grantedCoins = 0;
-    let totalCoins = 0;
+    let plan;
     if (placement === 'daily_checkin_3x') {
       const today = getTodayStr(now);
       if (user.lastAdCheckinDate === today) {
@@ -1159,19 +1181,12 @@ function createAppServer(options) {
         sendJson(res, 200, { is_valid: false });
         return;
       }
-      if (user.lastCheckinDate === today) {
+      plan = {
+        kind: 'checkin',
+        today,
         // Normal 100-coin checkin was already claimed; the ad reward only tops it up to 300.
-        grantedCoins = 200;
-      } else {
-        grantedCoins = 300;
-        user.lastCheckinDate = today;
-        user.checkinStreak = (user.checkinStreak || 0) + 1;
-      }
-      totalCoins = 300;
-      user.lastAdCheckinDate = today;
-      user.coins += grantedCoins;
-      intent.rewardDay = today;
-      addLedger(user, 'daily_checkin', grantedCoins, { withAd: true, today });
+        topUp: user.lastCheckinDate === today,
+      };
     } else if (placement === 'win_double_coins') {
       const wt = intent.winToken && db.winTokens ? db.winTokens[intent.winToken] : null;
       if (!wt || wt.openId !== ownerOpenId || wt.claimed || now > wt.expiresAt) {
@@ -1179,42 +1194,76 @@ function createAppServer(options) {
         sendJson(res, 200, { is_valid: false });
         return;
       }
-      grantedCoins = Number(wt.rewardCoins) || 0;
-      if (grantedCoins <= 0) {
+      const coins = Number(wt.rewardCoins) || 0;
+      if (coins <= 0) {
         sendJson(res, 200, { is_valid: false });
         return;
       }
-      totalCoins = grantedCoins;
-      wt.claimed = true;
-      wt.claimedAt = now;
-      wt.adIntentId = intentId;
-      user.coins += grantedCoins;
-      addLedger(user, 'win_double_coins', grantedCoins, { levelId: wt.levelId || 0 });
+      plan = { kind: 'double', wt, coins };
     } else {
       sendJson(res, 200, { is_valid: false });
       return;
     }
 
-    const rewardDay = getTodayStr(now);
-    bumpMetric(rewardDay, 'ssvRewards', placement, 1);
-    bumpMetric(rewardDay, 'ssvCoins', placement, grantedCoins);
+    // Snapshot the complete in-memory state before the first reward mutation.
+    // On a disk/rename failure we restore it and let WeChat retry (HTTP 500);
+    // coins, intent state and transaction dedupe must commit together or not at all.
+    const rollback = JSON.parse(JSON.stringify(db));
+    let grantedCoins = 0;
+    let totalCoins = 0;
+    try {
+      if (plan.kind === 'checkin') {
+        grantedCoins = plan.topUp ? 200 : 300;
+        if (!plan.topUp) {
+          user.lastCheckinDate = plan.today;
+          user.checkinStreak = (user.checkinStreak || 0) + 1;
+        }
+        totalCoins = 300;
+        user.lastAdCheckinDate = plan.today;
+        user.coins += grantedCoins;
+        intent.rewardDay = plan.today;
+        addLedger(user, 'daily_checkin', grantedCoins, { withAd: true, today: plan.today });
+      } else {
+        grantedCoins = plan.coins;
+        totalCoins = grantedCoins;
+        plan.wt.claimed = true;
+        plan.wt.claimedAt = now;
+        plan.wt.adIntentId = intentId;
+        user.coins += grantedCoins;
+        addLedger(user, 'win_double_coins', grantedCoins, { levelId: plan.wt.levelId || 0 });
+      }
 
-    intent.status = 'completed';
-    intent.completedAt = now;
-    intent.transactionId = transactionId;
-    intent.grantedCoins = grantedCoins;
-    intent.totalCoins = totalCoins;
-    db.adTransactions[transactionId] = {
-      transactionId,
-      intentId,
-      openId: ownerOpenId,
-      callbackUserIdPresent: Boolean(callbackOpenId),
-      placement,
-      ts: now,
-      createdAt: now,
-    };
-    user.updatedAt = now;
-    scheduleSave();
+      const rewardDay = getTodayStr(now);
+      bumpMetric(rewardDay, 'ssvRewards', placement, 1);
+      bumpMetric(rewardDay, 'ssvCoins', placement, grantedCoins);
+
+      intent.status = 'completed';
+      intent.completedAt = now;
+      intent.transactionId = transactionId;
+      intent.grantedCoins = grantedCoins;
+      intent.totalCoins = totalCoins;
+      db.adTransactions[transactionId] = {
+        transactionId,
+        intentId,
+        openId: ownerOpenId,
+        callbackUserIdPresent: Boolean(callbackOpenId),
+        placement,
+        ts: now,
+        createdAt: now,
+      };
+      user.updatedAt = now;
+      flushSaveSync();
+    } catch (persistErr) {
+      db = rollback;
+      console.error('[CarrotTD] SSV persistence failed, rolled back:', persistErr && persistErr.message ? persistErr.message : persistErr);
+      // Temporary storage failure: 5xx makes WeChat retry with the same transaction_id.
+      sendJson(res, 500, {
+        ok: false,
+        code: 'SSV_PERSIST_FAILED',
+        error: 'temporary storage failure, retry later',
+      });
+      return;
+    }
     sendJson(res, 200, { is_valid: true });
   }
 
@@ -2294,7 +2343,11 @@ function createAppServer(options) {
 
   server.flushSaveSync = flushSaveSync;
   server.closeApp = () => new Promise((resolve) => {
-    flushSaveSync();
+    try {
+      flushSaveSync();
+    } catch (e) {
+      console.error('[CarrotTD] close flush error:', e && e.message ? e.message : e);
+    }
     server.close(() => resolve());
   });
 
