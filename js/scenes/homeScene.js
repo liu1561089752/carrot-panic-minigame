@@ -120,6 +120,19 @@ export default class HomeScene {
   }
 
   /** 离线单机签到：奖励进入 offlineCoins（不上传、不与服务端余额合并） */
+  /** 自动对账成功由 Main 提示后调用；复位签到按钮状态并播放到账音效。 */
+  onAdRewardsReconciled(result) {
+    if (!result || !Array.isArray(result.recovered)) return;
+    let checkin = false;
+    for (let i = 0; i < result.recovered.length; i++) {
+      if (result.recovered[i] && result.recovered[i].placement === 'daily_checkin_3x') checkin = true;
+    }
+    if (checkin) {
+      this.claimingCheckin = false;
+      if (this.audio) this.audio.play('victory', 50);
+    }
+  }
+
   offlineCheckin() {
     if (!this.databus.canCheckinToday()) {
       this.claimingCheckin = false;
@@ -422,6 +435,10 @@ export default class HomeScene {
     // 3 倍签到广告依赖服务端 SSV intent：离线/未就绪时不显示广告入口（不展示假成功）
     const onlineMode = this.isOnlineMode();
     const hasAd = onlineMode && Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const pendingAd = typeof this.databus.getPendingAdIntent === 'function'
+      ? this.databus.getPendingAdIntent('daily_checkin_3x')
+      : null;
+    const hasAdRow = hasAd || Boolean(pendingAd);
     const mw = Math.min(344, SCREEN_WIDTH - 24);
     const mh = this.dailyTab === 'achieve' ? 426 : (hasAd ? 368 : 318);
     const mx = (SCREEN_WIDTH - mw) / 2;
@@ -467,7 +484,9 @@ export default class HomeScene {
       ctx.font = `700 12px ${FONT_FAMILY}`;
       ctx.fillStyle = PALETTE.INK_SOFT;
       let dailyHint;
-      if (!onlineMode) {
+      if (pendingAd) {
+        dailyHint = '广告奖励同步中，稍后自动到账';
+      } else if (!onlineMode) {
         const authState = this.network ? this.network.authState : 'offline';
         if (authState === 'retrying') {
           dailyHint = canClaim ? '登录重试中：可先离线签到，奖励进入离线钱包' : '登录重试中：今日已领取，明早再来';
@@ -486,35 +505,38 @@ export default class HomeScene {
       const policy = this.network ? this.network.remotePolicy : { dailyCheckinCoins: 100, dailyAdCheckinCoins: 300 };
       const normalCoins = policy.dailyCheckinCoins || 100;
       const adCoins = policy.dailyAdCheckinCoins || 300;
-      const normalBtn = { x: mx + 22, y: my + 212, w: mw - 44, h: hasAd ? 42 : 46 };
+      const normalBtn = { x: mx + 22, y: my + 212, w: mw - 44, h: hasAdRow ? 42 : 46 };
       const closeBtn = { x: SCREEN_WIDTH / 2 - 60, y: my + mh - 42, w: 120, h: 32 };
       this.hitboxes.dailyClaim = normalBtn;
       this.hitboxes.dailyClaimAd = null;
       this.hitboxes.closeModal = closeBtn;
 
       const normalLabel = canClaim
-        ? (hasAd ? `免费领取 +${normalCoins}` : (onlineMode ? `每日领取 +${normalCoins}` : `离线签到 +${normalCoins}`))
+        ? (hasAdRow ? `免费领取 +${normalCoins}` : (onlineMode ? `每日领取 +${normalCoins}` : `离线签到 +${normalCoins}`))
         : '今日已领取';
       drawJellyButton(ctx, normalBtn.x, normalBtn.y, normalBtn.w, normalBtn.h, {
-        fill: canClaim ? (hasAd ? PALETTE.WHITE : PALETTE.ORANGE) : '#E2E8F0',
+        fill: canClaim ? (hasAdRow ? PALETTE.WHITE : PALETTE.ORANGE) : '#E2E8F0',
         icon: drawCoinIcon,
         label: normalLabel,
-        textColor: (!hasAd && canClaim) ? PALETTE.WHITE : PALETTE.INK,
-        textStrokeWidth: (!hasAd && canClaim) ? 2.5 : 0,
-        fontSize: hasAd ? 14 : 15,
+        textColor: (!hasAdRow && canClaim) ? PALETTE.WHITE : PALETTE.INK,
+        textStrokeWidth: (!hasAdRow && canClaim) ? 2.5 : 0,
+        fontSize: hasAdRow ? 14 : 15,
         disabled: !canClaim,
-        lip: hasAd ? 3 : 4,
+        lip: hasAdRow ? 3 : 4,
       });
 
-      if (hasAd) {
+      if (hasAdRow) {
         const adBtn = { x: mx + 22, y: my + 264, w: mw - 44, h: 46 };
         this.hitboxes.dailyClaimAd = adBtn;
         drawJellyButton(ctx, adBtn.x, adBtn.y, adBtn.w, adBtn.h, {
-          fill: canClaim ? PALETTE.ORANGE : '#CBD5E1',
+          fill: pendingAd ? '#E2E8F0' : (canClaim ? PALETTE.ORANGE : '#CBD5E1'),
           icon: drawTvAdIcon,
-          label: canClaim ? `3倍超级补给 +${adCoins}` : '明日再来',
-          fontSize: 15,
-          disabled: !canClaim,
+          label: pendingAd
+            ? '广告奖励同步中，稍后自动到账'
+            : (canClaim ? `3倍超级补给 +${adCoins}` : '明日再来'),
+          textColor: pendingAd ? PALETTE.INK_SOFT : undefined,
+          fontSize: pendingAd ? 13 : 15,
+          disabled: Boolean(pendingAd) || !canClaim,
           lip: 4,
         });
       }
@@ -1187,6 +1209,22 @@ export default class HomeScene {
           }
           return;
         }
+        const pendingCheckin = typeof this.databus.getPendingAdIntent === 'function'
+          ? this.databus.getPendingAdIntent('daily_checkin_3x')
+          : null;
+        if (pendingCheckin && this.hitboxes.dailyClaimAd && pointInRect(x, y, this.hitboxes.dailyClaimAd)) {
+          if (this.claimingCheckin) return;
+          this.showToastSafe('广告奖励同步中，稍后自动到账');
+          if (this.network && typeof this.network.reconcilePendingAdIntents === 'function') {
+            Promise.resolve(this.network.reconcilePendingAdIntents(this.databus)).then((result) => {
+              if (result && Array.isArray(result.recovered) && result.recovered.length) {
+                this.showToastSafe('广告奖励已到账');
+                this.onAdRewardsReconciled(result);
+              }
+            }).catch(() => {});
+          }
+          return;
+        }
         if (!this.databus.canCheckinToday() || this.claimingCheckin) return;
 
         // 普通签到：登录进行中先等待，避免把离线签到日期写死导致当天在线签到被锁。
@@ -1256,14 +1294,22 @@ export default class HomeScene {
                 this.showToastSafe('3 倍签到奖励已到账');
               } else {
                 // 未确认/离线/拒绝：绝不当成功、不发离线金币；刷新权威 profile 以防 SSV 延迟到账
-                this.showToastSafe(formatNetworkError(res, '广告奖励尚未确认到账，请稍后重试'));
+                if (this.databus.getPendingAdIntent && this.databus.getPendingAdIntent('daily_checkin_3x')) {
+                  this.showToastSafe('广告奖励同步中，稍后自动到账');
+                } else {
+                  this.showToastSafe(formatNetworkError(res, '广告奖励尚未确认到账，请稍后重试'));
+                }
                 if (this.network && typeof this.network.refreshProfile === 'function') {
                   this.network.refreshProfile(this.databus);
                 }
               }
             }).catch(() => {
               this.claimingCheckin = false;
-              this.showToastSafe('广告奖励确认失败，请稍后重试');
+              if (this.databus.getPendingAdIntent && this.databus.getPendingAdIntent('daily_checkin_3x')) {
+                this.showToastSafe('广告奖励同步中，稍后自动到账');
+              } else {
+                this.showToastSafe('广告奖励确认失败，请稍后重试');
+              }
             });
           }, () => {
             // 广告取消 / intent 预检失败：复位状态，不发奖

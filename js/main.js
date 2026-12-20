@@ -47,12 +47,31 @@ export default class Main {
     if (typeof this.network.fetchLeaderboard === 'function') {
       this.network.fetchLeaderboard(this.databus, this.network.leaderboardTab || 'weekly');
     }
+    this.reconcileAdRewards();
   }
 
-  /** 未登录/离线/失败时尝试恢复会话；ensureSession 自身保证单例，不会并发重复登录 */
+  /** 冷启动、回前台、网络恢复后对账未确认的 SSV 广告奖励。 */
+  reconcileAdRewards() {
+    if (!this.network || typeof this.network.reconcilePendingAdIntents !== 'function') return;
+    if (typeof this.databus.getPendingAdIntents === 'function' && !this.databus.getPendingAdIntents().length) return;
+    this.network.reconcilePendingAdIntents(this.databus).then((result) => {
+      if (!result || !Array.isArray(result.recovered) || !result.recovered.length) return;
+      if (typeof wx !== 'undefined' && wx.showToast) {
+        try {
+          wx.showToast({ title: '广告奖励已到账', icon: 'none', duration: 1600 });
+        } catch (e) {
+          // ignore UI toast failures
+        }
+      }
+      if (this.scene && typeof this.scene.onAdRewardsReconciled === 'function') {
+        this.scene.onAdRewardsReconciled(result);
+      }
+    }).catch(() => {});
+  }
+
+  /** 未登录/离线/失败时尝试恢复会话；在线时确保会话并触发一次对账/刷新。 */
   tryResumeSession() {
     if (!this.network || typeof this.network.ensureSession !== 'function') return;
-    if (typeof this.network.isOnlineSession === 'function' && this.network.isOnlineSession()) return;
     this.network.ensureSession(this.databus).then((ok) => {
       if (ok) this.onSessionReady();
     }).catch(() => {});
@@ -153,6 +172,7 @@ export default class Main {
             if (typeof this.network.refreshProfile === 'function') {
               this.network.refreshProfile(this.databus).catch(() => {});
             }
+            this.reconcileAdRewards();
           } else {
             this.tryResumeSession();
           }
@@ -164,8 +184,7 @@ export default class Main {
       wx.onNetworkStatusChange((res) => {
         if (res && res.isConnected) this.tryResumeSession();
       });
-    }
-    if (wx.onAudioInterruptionBegin) {
+    }    if (wx.onAudioInterruptionBegin) {
       wx.onAudioInterruptionBegin(() => {
         if (this.audio) this.audio.pauseBgm();
       });

@@ -1464,6 +1464,49 @@ function createAppServer(options) {
       return;
     }
 
+    if (req.method === 'GET' && pathname === '/api/ad/intent/status') {
+      const auth = authenticateRequest(req, null, urlObj);
+      if (!auth) {
+        sendJson(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      const statusUser = normalizeUserRecord(auth.user, curWeek);
+      if (markUserSeen(statusUser, getTodayStr())) scheduleSave();
+      const intentId = (urlObj.searchParams.get('intentId') || '').trim();
+      if (!intentId) {
+        sendJson(res, 400, { ok: false, code: 'AD_INTENT_REQUIRED', error: 'intentId is required' });
+        return;
+      }
+      const intent = db.adIntents ? db.adIntents[intentId] : null;
+      if (!intent) {
+        sendJson(res, 404, { ok: false, code: 'AD_INTENT_INVALID', error: 'ad intent not found' });
+        return;
+      }
+      if (intent.openId !== auth.openId) {
+        logRiskEvent('ad_intent_status_cross_user', auth.openId, {});
+        sendJson(res, 403, { ok: false, code: 'AD_INTENT_FORBIDDEN', error: 'ad intent belongs to another user' });
+        return;
+      }
+      const completed = intent.status === 'completed';
+      const reply = {
+        ok: true,
+        intentId,
+        placement: intent.placement,
+        status: intent.status,
+        completed,
+        createdAt: intent.createdAt || 0,
+        completedAt: intent.completedAt || 0,
+        expiresAt: intent.expiresAt || 0,
+      };
+      if (completed) {
+        reply.grantedCoins = Number(intent.grantedCoins) || 0;
+        reply.totalCoins = Number(intent.totalCoins) || 0;
+        reply.user = sanitizeProfile(statusUser);
+      }
+      sendJson(res, 200, reply);
+      return;
+    }
+
     if (req.method !== 'POST') {
       sendJson(res, 404, { ok: false, error: 'not found' });
       return;

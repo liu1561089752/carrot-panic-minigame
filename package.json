@@ -4,7 +4,7 @@
   "private": true,
   "description": "Carrot Panic WeChat Mini Game client workspace",
   "scripts": {
-    "test:client": "node --no-warnings --import ./tests/register-loader.mjs tests/client/core.mjs && node --no-warnings --import ./tests/register-loader.mjs tests/client/scenes.mjs && node --no-warnings --import ./tests/register-loader.mjs tests/client/home.mjs && node --no-warnings --import ./tests/register-loader.mjs tests/client/integration.mjs",
+    "test:client": "node --no-warnings --import ./tests/register-loader.mjs tests/client/core.mjs && node --no-warnings --import ./tests/register-loader.mjs tests/client/scenes.mjs && node --no-warnings --import ./tests/register-loader.mjs tests/client/home.mjs && node --no-warnings --import ./tests/register-loader.mjs tests/client/integration.mjs && node --no-warnings --import ./tests/register-loader.mjs tests/client/delayed-recovery.mjs",
     "test:server": "npm --prefix server test",
     "test:levels": "npm --prefix server run validate:levels",
     "test": "npm run test:server && npm run test:levels && npm run test:client"

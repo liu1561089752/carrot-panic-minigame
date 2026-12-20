@@ -141,7 +141,8 @@ await test('BattleScene online win: waits for levelToken, server-confirmed rewar
   assert.equal(scene.uiHitboxes.doubleBtn, undefined, 'double button hidden after claimed');
 });
 
-await test('BattleScene double failure: not marked claimed, no local coins, message shown', async () => {
+await test('BattleScene double timeout: sync state blocks rewatch; pending intent recovers later', async () => {
+  let reconcileCalls = 0;
   const fakeNet = {
     online: true,
     hasSession: () => true,
@@ -151,7 +152,24 @@ await test('BattleScene double failure: not marked claimed, no local coins, mess
       databus.applyServerProfile({ coins: 900 });
       return { ok: true, firstClear: true, rewardCoins: 200, winToken: 'wtok-2', stars: 2, goldenCarrot: false, allClear: false, user: { coins: 900 } };
     },
-    claimDoubleWinReward: async () => ({ ok: false, pending: true, timeout: true, code: 'AD_VERIFICATION_TIMEOUT', error: '广告奖励确认超时，请稍后重试' }),
+    claimDoubleWinReward: async (databus) => {
+      databus.addPendingAdIntent({
+        type: 'double',
+        placement: 'win_double_coins',
+        intentId: 'intent-t2',
+        winToken: 'wtok-2',
+        requestId: 'dbl_t2',
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 600000,
+      });
+      return { ok: false, pending: true, timeout: true, code: 'AD_VERIFICATION_TIMEOUT', error: '广告奖励确认超时，请稍后重试' };
+    },
+    reconcilePendingAdIntents: async (databus) => {
+      reconcileCalls += 1;
+      databus.applyServerProfile({ coins: 1360 });
+      databus.removePendingAdIntent('intent-t2');
+      return { ok: true, recovered: [{ intentId: 'intent-t2', placement: 'win_double_coins', winToken: 'wtok-2', grantedCoins: 200 }], remaining: 0 };
+    },
     refreshProfile: async () => ({ ok: true }),
     startEndlessRun: async () => ({ ok: false }),
     reportEndlessWave: async () => ({ ok: true }),
@@ -169,12 +187,27 @@ await test('BattleScene double failure: not marked claimed, no local coins, mess
   const b = scene.uiHitboxes.doubleBtn;
   scene.handleTap(b.x + b.w / 2, b.y + b.h / 2);
   await sleep(10);
+  assert.equal(adManager.showRewardedCalls.length, 1);
   assert.equal(scene.doubleClaimed, false, 'must not mark claimed on timeout');
   assert.equal(scene.doubleAwardedCoins, 0);
   assert.equal(db.save.coins, 900, 'no local coins on unconfirmed double');
-  assert.ok(scene.doubleMessage.indexOf('超时') >= 0);
+  assert.ok(scene.doubleMessage.indexOf('同步中') >= 0);
+  assert.ok(db.getPendingAdIntent('win_double_coins'), 'pending double intent persisted');
   scene.render(fakeCtx);
-  assert.ok(scene.uiHitboxes.doubleBtn, 'double button still available for retry after unconfirmed');
+  assert.ok(scene.uiHitboxes.doubleBtn, 'sync-state double button remains visible');
+
+  // Tapping the sync-state button must reconcile instead of opening another ad.
+  const b2 = scene.uiHitboxes.doubleBtn;
+  scene.handleTap(b2.x + b2.w / 2, b2.y + b2.h / 2);
+  await sleep(10);
+  assert.equal(adManager.showRewardedCalls.length, 1, 'no repeated ad while reward is syncing');
+  assert.equal(reconcileCalls, 1);
+  assert.equal(scene.doubleClaimed, true);
+  assert.equal(scene.doubleAwardedCoins, 200);
+  assert.equal(db.save.coins, 1360);
+  assert.equal(db.getPendingAdIntent('win_double_coins'), null);
+  scene.render(fakeCtx);
+  assert.equal(scene.uiHitboxes.doubleBtn, undefined, 'double button hidden after delayed recovery');
 });
 
 await test('BattleScene server rejection: replay zero reward + retryable failure path', async () => {

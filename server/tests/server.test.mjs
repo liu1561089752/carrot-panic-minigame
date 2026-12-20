@@ -583,12 +583,23 @@ test('ad intents are user-bound, supersedable, expiring, and daily-limited', asy
 
     const d3 = await createAdIntent(ctx, tokenD, 'daily_checkin_3x', 'intent-d-3');
     assert.equal(d3.status, 200);
+    const pendingStatus = await reqJson(ctx.baseUrl, `/api/ad/intent/status?intentId=${encodeURIComponent(d3.data.intentId)}`, { token: tokenD });
+    assert.equal(pendingStatus.status, 200);
+    assert.equal(pendingStatus.data.completed, false);
+    assert.equal(pendingStatus.data.status, 'pending');
+    const crossStatus = await reqJson(ctx.baseUrl, `/api/ad/intent/status?intentId=${encodeURIComponent(d3.data.intentId)}`, { token: tokenA });
+    assert.equal(crossStatus.status, 403);
     const d3Accepted = await ssvReward(
       ctx,
       ssvPayload(d3.data.intentId, 'ad_intent_user_d', 'daily_checkin_3x', 'txn-d3-valid')
     );
     assert.deepEqual(d3Accepted.data, { is_valid: true });
     assert.equal((await getProfile(ctx, tokenD)).coins, 620);
+    const completedStatus = await reqJson(ctx.baseUrl, `/api/ad/intent/status?intentId=${encodeURIComponent(d3.data.intentId)}`, { token: tokenD });
+    assert.equal(completedStatus.status, 200);
+    assert.equal(completedStatus.data.completed, true);
+    assert.equal(completedStatus.data.grantedCoins, 300);
+    assert.equal(completedStatus.data.user.coins, 620);
     const cancelCompleted = await post(ctx, '/api/ad/intent/cancel', tokenD, {
       intentId: d3.data.intentId,
       reason: 'user_cancel',

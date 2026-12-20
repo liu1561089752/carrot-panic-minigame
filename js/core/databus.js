@@ -59,6 +59,8 @@ export function createDefaultSave() {
     levelStats: {},
     // 联网结算失败且尚未确认的结算请求（使用原 requestId 重试，服务端幂等）。
     pendingSettlements: [],
+    // 已展示但尚未最终确认的 SSV 广告奖励，用于异步到账恢复。
+    pendingAdIntents: [],
   };
 }
 
@@ -121,6 +123,42 @@ function migratePendingSettlements(raw) {
     out.push(item);
   }
   return out.slice(-20);
+}
+
+function cleanPendingAdIntent(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const placement = raw.placement === 'daily_checkin_3x' || raw.placement === 'win_double_coins'
+    ? raw.placement
+    : '';
+  const type = raw.type === 'checkin' || raw.type === 'double' ? raw.type : '';
+  const intentId = typeof raw.intentId === 'string' ? raw.intentId.trim().slice(0, 80) : '';
+  if (!placement || !type || !intentId) return null;
+  if (placement === 'daily_checkin_3x' && type !== 'checkin') return null;
+  if (placement === 'win_double_coins' && type !== 'double') return null;
+  const winToken = typeof raw.winToken === 'string' ? raw.winToken.trim().slice(0, 128) : '';
+  if (type === 'double' && !winToken) return null;
+  return {
+    type,
+    placement,
+    intentId,
+    winToken,
+    requestId: typeof raw.requestId === 'string' ? raw.requestId.trim().slice(0, 80) : '',
+    createdAt: clampNum(raw.createdAt, 0, Number.MAX_SAFE_INTEGER, 0),
+    expiresAt: clampNum(raw.expiresAt, 0, Number.MAX_SAFE_INTEGER, 0),
+  };
+}
+
+function migratePendingAdIntents(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = raw.length - 1; i >= 0; i--) {
+    const item = cleanPendingAdIntent(raw[i]);
+    if (!item || seen.has(item.intentId)) continue;
+    seen.add(item.intentId);
+    out.unshift(item);
+  }
+  return out.slice(-10);
 }
 
 export function migrateSave(raw) {
@@ -212,6 +250,7 @@ export function migrateSave(raw) {
     towerTech: tech,
     levelStats: cleanLevelStats,
     pendingSettlements: migratePendingSettlements(raw.pendingSettlements),
+    pendingAdIntents: migratePendingAdIntents(raw.pendingAdIntents),
   };
 }
 
@@ -580,6 +619,64 @@ export default class DataBus {
 
   getPendingSettlements() {
     return Array.isArray(this.save.pendingSettlements) ? this.save.pendingSettlements.slice() : [];
+  }
+
+  /** 记录已展示但尚未确认到账的 SSV 广告 intent，供冷启动/回前台/网络恢复时对账。 */
+  addPendingAdIntent(op) {
+    const item = cleanPendingAdIntent(op);
+    if (!item) return false;
+    if (!Array.isArray(this.save.pendingAdIntents)) this.save.pendingAdIntents = [];
+    let replaced = false;
+    for (let i = 0; i < this.save.pendingAdIntents.length; i++) {
+      if (this.save.pendingAdIntents[i] && this.save.pendingAdIntents[i].intentId === item.intentId) {
+        this.save.pendingAdIntents[i] = item;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) this.save.pendingAdIntents.push(item);
+    if (this.save.pendingAdIntents.length > 10) {
+      this.save.pendingAdIntents = this.save.pendingAdIntents.slice(-10);
+    }
+    this.persist();
+    return true;
+  }
+
+  updatePendingAdIntent(intentId, patch) {
+    if (!intentId || !patch || typeof patch !== 'object') return false;
+    if (!Array.isArray(this.save.pendingAdIntents)) return false;
+    for (let i = 0; i < this.save.pendingAdIntents.length; i++) {
+      const cur = this.save.pendingAdIntents[i];
+      if (!cur || cur.intentId !== intentId) continue;
+      const next = cleanPendingAdIntent(Object.assign({}, cur, patch, { intentId }));
+      if (!next) return false;
+      this.save.pendingAdIntents[i] = next;
+      this.persist();
+      return true;
+    }
+    return false;
+  }
+
+  removePendingAdIntent(intentId) {
+    if (!intentId || !Array.isArray(this.save.pendingAdIntents)) return false;
+    const next = this.save.pendingAdIntents.filter((item) => item && item.intentId !== intentId);
+    if (next.length === this.save.pendingAdIntents.length) return false;
+    this.save.pendingAdIntents = next;
+    this.persist();
+    return true;
+  }
+
+  getPendingAdIntents() {
+    return Array.isArray(this.save.pendingAdIntents) ? this.save.pendingAdIntents.slice() : [];
+  }
+
+  getPendingAdIntent(placement) {
+    if (!Array.isArray(this.save.pendingAdIntents)) return null;
+    for (let i = this.save.pendingAdIntents.length - 1; i >= 0; i--) {
+      const item = this.save.pendingAdIntents[i];
+      if (item && (!placement || item.placement === placement)) return item;
+    }
+    return null;
   }
 
   toggleMute() {

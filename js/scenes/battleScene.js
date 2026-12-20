@@ -2048,6 +2048,33 @@ export default class BattleScene {
     ctx.restore();
   }
 
+  getPendingDoubleAd() {
+    if (!this.databus || typeof this.databus.getPendingAdIntents !== 'function') return null;
+    const list = this.databus.getPendingAdIntents();
+    for (let i = list.length - 1; i >= 0; i--) {
+      const item = list[i];
+      if (!item || item.placement !== 'win_double_coins') continue;
+      if (this.winToken && item.winToken && item.winToken !== this.winToken) continue;
+      return item;
+    }
+    return null;
+  }
+
+  onAdRewardsReconciled(result) {
+    if (!result || !Array.isArray(result.recovered) || !this.winToken) return;
+    for (let i = 0; i < result.recovered.length; i++) {
+      const rec = result.recovered[i];
+      if (!rec || rec.placement !== 'win_double_coins') continue;
+      if (rec.winToken && rec.winToken !== this.winToken) continue;
+      this.doublePending = false;
+      this.doubleClaimed = true;
+      this.doubleAwardedCoins = Math.max(0, Math.floor(Number(rec.grantedCoins) || 0));
+      this.doubleMessage = '双倍奖励已到账（延迟同步）';
+      if (this.audio) this.audio.play('coin', 50);
+      return;
+    }
+  }
+
   renderResultModal(ctx) {
     ctx.save();
     ctx.fillStyle = 'rgba(63, 46, 38, 0.65)';
@@ -2056,11 +2083,12 @@ export default class BattleScene {
     const isWin = this.resultState === 'win';
     const summary = this.rewardSummary || { stars: 0, goldenCarrot: false, allClear: false, rewardCoins: 0 };
     const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const pendingDoubleAd = isWin ? this.getPendingDoubleAd() : null;
     const isEndlessLose = !isWin && this.isEndless;
     const pendingWin = isWin && this.completionState === 'pending';
-    // 双倍按钮只在服务端确认首通（拿到 winToken）后展示；广告未就绪不显示假入口
+    // 双倍按钮只在服务端确认首通（拿到 winToken）后展示；广告未就绪时若有待对账 intent 仍展示同步态
     const showDbl = isWin && this.completionState === 'confirmed' && summary.firstClear === true &&
-      Boolean(this.winToken) && !this.doubleClaimed && (this.doublePending || hasAd);
+      Boolean(this.winToken) && !this.doubleClaimed && (this.doublePending || hasAd || Boolean(pendingDoubleAd));
     const showRetry = isWin && this.completionState === 'failed' && this.completionRetryable;
     const showRevive = !isWin && !this.adUsedThisRun && hasAd;
     const mw = Math.min(332, SCREEN_WIDTH - 28);
@@ -2129,6 +2157,9 @@ export default class BattleScene {
       } else if (this.doublePending) {
         statusMsg = '正在确认广告双倍奖励...';
         statusColor = '#D97706';
+      } else if (pendingDoubleAd) {
+        statusMsg = '广告奖励同步中，稍后自动到账';
+        statusColor = '#D97706';
       } else if (this.doubleMessage) {
         statusMsg = this.doubleMessage;
         statusColor = this.doubleClaimed ? '#059669' : '#DC2626';
@@ -2150,9 +2181,11 @@ export default class BattleScene {
         drawJellyButton(ctx, bDbl.x, bDbl.y, bDbl.w, bDbl.h, {
           fill: PALETTE.MINT,
           icon: drawTvAdIcon,
-          label: this.doublePending ? '正在确认双倍奖励...' : `双倍领币 (+${summary.rewardCoins})`,
-          fontSize: 15,
-          disabled: this.doublePending,
+          label: pendingDoubleAd
+            ? '广告奖励同步中，稍后自动到账'
+            : (this.doublePending ? '正在确认双倍奖励...' : `双倍领币 (+${summary.rewardCoins})`),
+          fontSize: pendingDoubleAd ? 13 : 15,
+          disabled: this.doublePending || Boolean(pendingDoubleAd),
         });
       }
 
@@ -2385,6 +2418,23 @@ export default class BattleScene {
         return;
       }
       if (this.uiHitboxes.doubleBtn && pointInRect(x, y, this.uiHitboxes.doubleBtn) && !this.doubleClaimed && !this.doublePending) {
+        const pendingDouble = this.getPendingDoubleAd();
+        if (pendingDouble) {
+          if (typeof wx !== 'undefined' && wx.showToast) {
+            wx.showToast({ title: '广告奖励同步中，稍后自动到账', icon: 'none', duration: 1600 });
+          }
+          if (this.network && typeof this.network.reconcilePendingAdIntents === 'function') {
+            Promise.resolve(this.network.reconcilePendingAdIntents(this.databus)).then((result) => {
+              if (result && Array.isArray(result.recovered) && result.recovered.length) {
+                this.onAdRewardsReconciled(result);
+                if (typeof wx !== 'undefined' && wx.showToast) {
+                  wx.showToast({ title: '广告奖励已到账', icon: 'none', duration: 1600 });
+                }
+              }
+            }).catch(() => {});
+          }
+          return;
+        }
         if (this.completionState !== 'confirmed' || !this.winToken || !this.rewardSummary.firstClear) {
           if (typeof wx !== 'undefined' && wx.showToast) {
             wx.showToast({ title: '当前结算状态暂不可领取双倍奖励', icon: 'none', duration: 1400 });
@@ -2425,15 +2475,21 @@ export default class BattleScene {
               this.doubleMessage = '双倍奖励已由服务端确认到账';
               this.audio.play('coin', 50);
             } else {
-              // 未确认：不标记 doubleClaimed、不在本地加币；刷新权威 profile 以防 SSV 已到账
-              this.doubleMessage = formatNetworkError(res, '双倍奖励未确认，未到账');
+              // 未确认：不标记 doubleClaimed、不在本地加币；待对账记录存在时进入“同步中”安抚态，禁止重复看广告
+              if (this.getPendingDoubleAd()) {
+                this.doubleMessage = '广告奖励同步中，稍后自动到账';
+              } else {
+                this.doubleMessage = formatNetworkError(res, '双倍奖励未确认，未到账');
+              }
               if (this.network && typeof this.network.refreshProfile === 'function') {
                 this.network.refreshProfile(this.databus);
               }
             }
           }).catch(() => {
             this.doublePending = false;
-            this.doubleMessage = '双倍奖励确认异常，未到账';
+            this.doubleMessage = this.getPendingDoubleAd()
+              ? '广告奖励同步中，稍后自动到账'
+              : '双倍奖励确认异常，未到账';
           });
         }, () => {
           // 取消 / 预检失败：不标记已领取、不发奖（AdManager 已按原因 toast 提示）

@@ -45,6 +45,15 @@ function isTransientSettlementFailure(res) {
   return res.code === 'SESSION_NOT_READY' || res.code === 'CONFIG_INVALID';
 }
 
+function shouldKeepPendingAdIntent(res) {
+  if (!res) return true;
+  if (res.ok) return false;
+  if (res.pending || res.timeout || res.offline || res.pendingAuth || res.configInvalid) return true;
+  if (res.statusCode === 401 || res.code === 'UNAUTHORIZED' || res.code === 'AUTH_EXPIRED') return true;
+  if (res.statusCode >= 500 && res.statusCode < 600) return true;
+  return res.code === 'SESSION_NOT_READY' || res.code === 'CONFIG_INVALID';
+}
+
 /**
  * 未登录/离线等“请求根本没发出去”的失败：调用方可用单机钱包处理。
  * 已发出但超时/网络中断的失败不在此列（避免服务端已处理时重复发奖）。
@@ -73,9 +82,13 @@ export function formatNetworkError(res, fallback) {
     AD_INTENT_EXPIRED: '广告凭证已过期，请重试',
     AD_INTENT_MISMATCH: '广告凭证与奖励不匹配，奖励未发放',
     AD_INTENT_DAILY_LIMIT: '今日广告奖励次数已用完',
+    AD_INTENT_RATE_LIMIT: '操作过于频繁，请稍后再试',
+    AD_REWARD_DAILY_LIMIT: '今日该广告奖励次数已用完',
     AD_REWARD_ALREADY_GRANTED: '今日广告签到奖励已领取',
-    AD_VERIFICATION_PENDING: '广告奖励确认中，请稍后重试',
-    AD_VERIFICATION_TIMEOUT: '广告奖励确认超时，请稍后重试',
+    AD_INTENT_ALREADY_COMPLETED: '广告奖励已发放',
+    AD_INTENT_FORBIDDEN: '广告凭证不属于当前账号',
+    AD_VERIFICATION_PENDING: '广告奖励同步中，稍后自动到账',
+    AD_VERIFICATION_TIMEOUT: '广告奖励同步中，稍后自动到账',
     LEVEL_TOKEN_REQUIRED: '缺少通关凭证，本局未计入联机',
     LEVEL_SESSION_REQUIRED: '缺少通关凭证，本局未计入联机',
     LEVEL_SESSION_INVALID: '通关凭证已失效，本局未计入联机',
@@ -128,6 +141,7 @@ export default class NetworkClient {
     this.networkConnected = true;
     this.sessionPromise = null;
     this.pendingFlushPromise = null;
+    this.reconcilePromise = null;
     this.databusRef = null;
     this._boundNetworkChange = null;
 
@@ -561,7 +575,8 @@ export default class NetworkClient {
           error: '网络中断，广告奖励尚未确认，请稍后重试',
         };
       }
-      if (Date.now() + AD_PENDING_POLL_MS > deadline) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
         return {
           ok: false,
           pending: true,
@@ -570,7 +585,8 @@ export default class NetworkClient {
           error: '广告奖励确认超时，请稍后重试',
         };
       }
-      await sleep(AD_PENDING_POLL_MS);
+      // Wait the exact remainder on the last iteration so the budget is truly ~15s.
+      await sleep(Math.min(AD_PENDING_POLL_MS, remainingMs));
     }
   }
 
@@ -736,12 +752,41 @@ export default class NetworkClient {
       });
   }
 
+  trackPendingAdIntent(databus, op) {
+    if (!databus || typeof databus.addPendingAdIntent !== 'function') return null;
+    const intents = typeof databus.getPendingAdIntents === 'function' ? databus.getPendingAdIntents() : [];
+    let existing = null;
+    for (let i = 0; i < intents.length; i++) {
+      if (intents[i] && intents[i].intentId === op.intentId) {
+        existing = intents[i];
+        break;
+      }
+    }
+    const requestId = (typeof op.requestId === 'string' && op.requestId.trim())
+      ? op.requestId.trim()
+      : ((existing && existing.requestId) || this.makeRequestId(op.type === 'double' ? 'dbl' : 'chk'));
+    const merged = Object.assign({}, existing || {}, op, {
+      requestId,
+      createdAt: (existing && existing.createdAt) || op.createdAt || Date.now(),
+    });
+    databus.addPendingAdIntent(merged);
+    return merged;
+  }
+
+  finishPendingAdIntent(databus, intentId, res) {
+    if (!databus || !intentId || typeof databus.removePendingAdIntent !== 'function') return;
+    if (res && res.ok) {
+      databus.removePendingAdIntent(intentId);
+      return;
+    }
+    if (!shouldKeepPendingAdIntent(res)) databus.removePendingAdIntent(intentId);
+  }
+
   /** 双倍奖励：winToken + adIntentId + requestId；202 pending 时轮询到服务端确认。 */
   claimDoubleWinReward(databus, options) {
     const opts = (typeof options === 'string') ? { winToken: options } : (options || {});
     const winToken = (typeof opts.winToken === 'string' && opts.winToken) ? opts.winToken : this.lastWinToken;
     const adIntentId = typeof opts.adIntentId === 'string' ? opts.adIntentId.trim() : '';
-    const requestId = opts.requestId || this.makeRequestId('dbl');
     if (!this.hasSession()) return Promise.resolve(this.notLoggedInResult());
     if (!winToken) {
       return Promise.resolve({ ok: false, code: 'WIN_TOKEN_REQUIRED', error: '缺少通关凭证，无法领取双倍奖励' });
@@ -749,8 +794,20 @@ export default class NetworkClient {
     if (!adIntentId) {
       return Promise.resolve({ ok: false, code: 'AD_INTENT_REQUIRED', error: '缺少广告凭证，双倍奖励未发放' });
     }
+    const tracked = this.trackPendingAdIntent(databus, {
+      type: 'double',
+      placement: 'win_double_coins',
+      intentId: adIntentId,
+      winToken,
+      requestId: typeof opts.requestId === 'string' ? opts.requestId : '',
+    });
+    const requestId = (tracked && tracked.requestId) || opts.requestId || this.makeRequestId('dbl');
     const exec = () => this.postIdempotent('/api/level/double', { winToken, adIntentId }, requestId, { maxAttempts: 1 });
-    return this.pollPendingAdReward(exec).then((res) => this.applyRewardResponse(databus, res));
+    return this.pollPendingAdReward(exec).then((res) => {
+      const applied = this.applyRewardResponse(databus, res);
+      this.finishPendingAdIntent(databus, adIntentId, res);
+      return applied;
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -777,17 +834,127 @@ export default class NetworkClient {
     const readyPromise = this.hasSession() ? Promise.resolve(true) : this.ensureSession(databus);
     return readyPromise.then((ready) => {
       if (!ready) return this.sessionFailureResult('未登录或离线，无法使用广告奖励');
+      const intentRequestId = requestId || this.makeRequestId('intent');
       const body = {
         placement: place,
-        requestId: requestId || this.makeRequestId('intent'),
+        requestId: intentRequestId,
       };
       if (winToken) body.winToken = winToken;
       return this.request('POST', '/api/ad/intent', body, { auth: true }).then((res) => {
-        if (res && res.ok && typeof res.intentId === 'string' && res.intentId) return res;
+        if (res && res.ok && typeof res.intentId === 'string' && res.intentId) {
+          return Object.assign({}, res, { requestId: intentRequestId });
+        }
         if (res && res.ok) return { ok: false, code: 'BAD_RESPONSE', error: '服务端未返回广告凭证' };
         return res || { ok: false, code: 'INTENT_FAILED', error: '广告奖励校验失败，请稍后再试' };
       });
     });
+  }
+
+  /** 客户端加载失败、展示失败、提前关闭或超时时，使服务端 intent 失效。 */
+  cancelAdIntent(intentId, reason, requestId) {
+    const id = typeof intentId === 'string' ? intentId.trim() : '';
+    if (!id) return Promise.resolve({ ok: false, code: 'AD_INTENT_REQUIRED', error: '缺少广告凭证' });
+    if (!this.hasSession()) return Promise.resolve(this.notLoggedInResult());
+    const body = {
+      intentId: id,
+      reason: typeof reason === 'string' && reason ? reason : 'user_cancel',
+    };
+    const rid = typeof requestId === 'string' ? requestId.trim() : '';
+    if (rid) body.requestId = rid;
+    return this.request('POST', '/api/ad/intent/cancel', body, { auth: true }).catch(() => ({
+      ok: false,
+      code: 'REQUEST_FAILED',
+      error: '取消广告凭证失败',
+    }));
+  }
+
+  /** 查询某个 intent 是否已由可信 SSV 回调完成，并在完成时同步权威 profile。 */
+  queryAdIntentStatus(databus, intentId) {
+    if (!this.hasSession()) return Promise.resolve(this.notLoggedInResult());
+    const id = typeof intentId === 'string' ? intentId.trim() : '';
+    if (!id) return Promise.resolve({ ok: false, code: 'AD_INTENT_REQUIRED', error: '缺少广告凭证' });
+    return this.request('GET', `/api/ad/intent/status?intentId=${encodeURIComponent(id)}`, undefined, { auth: true })
+      .then((res) => {
+        if (res && res.ok && res.completed && res.user && databus) {
+          databus.applyServerProfile(res.user);
+        }
+        return res;
+      });
+  }
+
+  /**
+   * 对账持久化的广告 intent：完成则同步 profile 并移除；已取消/过期/被替代则清理；
+   * 仍在等待 SSV 回调则保留。返回 recovered 供 UI 更新到账态与轻提示。
+   */
+  reconcilePendingAdIntents(databus) {
+    if (!databus || typeof databus.getPendingAdIntents !== 'function') {
+      return Promise.resolve({ ok: true, recovered: [], remaining: 0 });
+    }
+    const pending = databus.getPendingAdIntents();
+    if (!pending.length) return Promise.resolve({ ok: true, recovered: [], remaining: 0 });
+    if (!this.hasSession()) {
+      return Promise.resolve({
+        ok: false,
+        code: 'SESSION_NOT_READY',
+        recovered: [],
+        remaining: pending.length,
+      });
+    }
+    if (this.reconcilePromise) return this.reconcilePromise;
+
+    this.reconcilePromise = (async () => {
+      const recovered = [];
+      let remaining = 0;
+      for (let i = 0; i < pending.length; i += 1) {
+        const item = pending[i];
+        if (!item || !item.intentId) continue;
+        let res = null;
+        try {
+          res = await this.queryAdIntentStatus(databus, item.intentId);
+        } catch (e) {
+          res = null;
+        }
+        if (res && res.ok && res.completed) {
+          recovered.push({
+            intentId: item.intentId,
+            placement: item.placement,
+            winToken: item.winToken || '',
+            grantedCoins: Math.max(0, Math.floor(Number(res.grantedCoins) || 0)),
+            totalCoins: Math.max(0, Math.floor(Number(res.totalCoins) || 0)),
+          });
+          databus.removePendingAdIntent(item.intentId);
+          continue;
+        }
+        if (res && res.ok) {
+          const terminal = res.status === 'cancelled' || res.status === 'expired' ||
+            res.status === 'superseded' || res.status === 'failed';
+          const localExpired = Number(item.expiresAt) > 0 &&
+            Date.now() > Number(item.expiresAt) + 5 * 60 * 1000;
+          if (terminal || localExpired) {
+            databus.removePendingAdIntent(item.intentId);
+          } else {
+            remaining += 1;
+          }
+          continue;
+        }
+        if (res && (res.statusCode === 404 || res.statusCode === 403 ||
+          res.code === 'AD_INTENT_INVALID' || res.code === 'AD_INTENT_FORBIDDEN')) {
+          databus.removePendingAdIntent(item.intentId);
+          continue;
+        }
+        // Network/timeout/auth errors keep the record for the next foreground or reconnect.
+        remaining += 1;
+      }
+      return { ok: remaining === 0, recovered, remaining };
+    })().catch(() => ({
+      ok: false,
+      recovered: [],
+      remaining: databus.getPendingAdIntents().length,
+    })).then((result) => {
+      this.reconcilePromise = null;
+      return result;
+    });
+    return this.reconcilePromise;
   }
 
   // ---------------------------------------------------------------------------
@@ -809,7 +976,8 @@ export default class NetworkClient {
       opts = Object.assign({}, options || {});
     }
     const withAd = Boolean(opts.withAd);
-    const requestId = opts.requestId || this.makeRequestId('chk');
+    const explicitRequestId = typeof opts.requestId === 'string' ? opts.requestId.trim() : '';
+    const baseRequestId = explicitRequestId || this.makeRequestId('chk');
     if (!this.hasSession()) return Promise.resolve(this.notLoggedInResult());
 
     if (withAd) {
@@ -817,11 +985,23 @@ export default class NetworkClient {
       if (!adIntentId) {
         return Promise.resolve({ ok: false, code: 'AD_INTENT_REQUIRED', error: '缺少广告凭证，广告签到奖励未发放' });
       }
+      const tracked = this.trackPendingAdIntent(databus, {
+        type: 'checkin',
+        placement: 'daily_checkin_3x',
+        intentId: adIntentId,
+        winToken: '',
+        requestId: explicitRequestId,
+      });
+      const requestId = (tracked && tracked.requestId) || baseRequestId;
       const exec = () => this.postIdempotent('/api/checkin', { withAd: true, adIntentId }, requestId, { maxAttempts: 1 });
-      return this.pollPendingAdReward(exec).then((res) => this.applyRewardResponse(databus, res));
+      return this.pollPendingAdReward(exec).then((res) => {
+        const applied = this.applyRewardResponse(databus, res);
+        this.finishPendingAdIntent(databus, adIntentId, res);
+        return applied;
+      });
     }
 
-    return this.postIdempotent('/api/checkin', { withAd: false }, requestId, { maxAttempts: 2 })
+    return this.postIdempotent('/api/checkin', { withAd: false }, baseRequestId, { maxAttempts: 2 })
       .then((res) => this.applyRewardResponse(databus, res));
   }
 

@@ -111,6 +111,30 @@ export default class AdManager {
     }
   }
 
+  registerPendingAdIntent(placement, intentId, intentRes, winToken) {
+    if (!intentId || !this.databus || typeof this.databus.addPendingAdIntent !== 'function') return;
+    const isDouble = placement === 'win_double_coins';
+    this.databus.addPendingAdIntent({
+      type: isDouble ? 'double' : 'checkin',
+      placement,
+      intentId,
+      winToken: isDouble ? (winToken || '') : '',
+      requestId: intentRes && typeof intentRes.requestId === 'string' ? intentRes.requestId : '',
+      createdAt: Date.now(),
+      expiresAt: intentRes && Number(intentRes.expiresAt) ? Number(intentRes.expiresAt) : 0,
+    });
+  }
+
+  discardPendingAdIntent(intentId, reason) {
+    if (!intentId) return;
+    if (this.databus && typeof this.databus.removePendingAdIntent === 'function') {
+      this.databus.removePendingAdIntent(intentId);
+    }
+    if (this.network && typeof this.network.cancelAdIntent === 'function') {
+      Promise.resolve(this.network.cancelAdIntent(intentId, reason || 'user_cancel')).catch(() => {});
+    }
+  }
+
   getPolicy() {
     const remote = (this.network && this.network.remotePolicy) || {};
     const merged = Object.assign({}, DEFAULT_AD_POLICY, remote);
@@ -493,32 +517,14 @@ export default class AdManager {
       })
       : Promise.resolve(null);
 
+    let createdIntentId = '';
     Promise.resolve(intentPromise).then((intentRes) => {
       if (sessionId !== this.rewardedSessionId) return;
       this.intentPending = false;
 
-      if (this.rewardedState === 'showing') {
-        this.isShowingAd = false;
-        cancel('BUSY');
-        return;
-      }
-      if (!this.isRewardedLoaded()) {
-        this.isShowingAd = false;
-        this.notifyToast('广告还没准备好，请稍后再试');
-        cancel('NOT_READY');
-        return;
-      }
-
-      let payload = { placement, adIntentId: '' };
-      let ssvData = {
-        userId: (this.databus && this.databus.save && this.databus.save.openId) || '',
-        rewardItem: placement,
-        rewardAmount: 0,
-        customData: '',
-      };
-
+      let intentId = '';
       if (needsIntent) {
-        const intentId = (intentRes && intentRes.ok && typeof intentRes.intentId === 'string')
+        intentId = (intentRes && intentRes.ok && typeof intentRes.intentId === 'string')
           ? intentRes.intentId
           : '';
         if (!intentId) {
@@ -527,7 +533,33 @@ export default class AdManager {
           cancel('INTENT_FAILED', intentRes || {});
           return;
         }
-        payload = { placement, adIntentId: intentId };
+        createdIntentId = intentId;
+        this.registerPendingAdIntent(placement, intentId, intentRes, showOptions.winToken);
+      }
+
+      if (this.rewardedState === 'showing') {
+        this.isShowingAd = false;
+        if (intentId) this.discardPendingAdIntent(intentId, 'preflight_fail');
+        cancel('BUSY');
+        return;
+      }
+      if (!this.isRewardedLoaded()) {
+        this.isShowingAd = false;
+        if (intentId) this.discardPendingAdIntent(intentId, 'load_fail');
+        this.notifyToast('广告还没准备好，请稍后再试');
+        cancel('NOT_READY');
+        return;
+      }
+
+      let payload = { placement, adIntentId: intentId };
+      let ssvData = {
+        userId: (this.databus && this.databus.save && this.databus.save.openId) || '',
+        rewardItem: placement,
+        rewardAmount: 0,
+        customData: '',
+      };
+
+      if (needsIntent) {
         ssvData = {
           userId: (this.databus && this.databus.save && this.databus.save.openId) || '',
           rewardItem: placement,
@@ -545,6 +577,7 @@ export default class AdManager {
         } catch (e) {
           if (needsIntent) {
             this.isShowingAd = false;
+            this.discardPendingAdIntent(intentId, 'preflight_fail');
             this.notifyToast('广告服务端验证设置失败，已取消');
             cancel('SSV_SETUP_FAILED', payload);
             return;
@@ -552,6 +585,7 @@ export default class AdManager {
         }
       } else if (needsIntent) {
         this.isShowingAd = false;
+        this.discardPendingAdIntent(intentId, 'preflight_fail');
         this.notifyToast('当前微信版本不支持广告服务端验证，请升级微信后重试');
         cancel('SSV_UNSUPPORTED');
         return;
@@ -562,6 +596,7 @@ export default class AdManager {
       if (sessionId !== this.rewardedSessionId) return;
       this.intentPending = false;
       this.isShowingAd = false;
+      if (createdIntentId) this.discardPendingAdIntent(createdIntentId, 'preflight_fail');
       this.notifyToast('广告奖励校验失败，请稍后再试');
       cancel('INTENT_FAILED');
     });
@@ -598,6 +633,12 @@ export default class AdManager {
         this.scheduleRewardedRetry();
       } else {
         this.scheduleRewardedReload(350);
+      }
+      if (payload.adIntentId) {
+        const cancelReason = outcome === 'load_fail'
+          ? 'load_fail'
+          : (reason === 'CLOSE_TIMEOUT' ? 'timeout' : 'user_skipped');
+        this.discardPendingAdIntent(payload.adIntentId, cancelReason);
       }
       if (onCancel) onCancel(reason || 'SKIPPED');
     };

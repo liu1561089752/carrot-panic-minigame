@@ -131,6 +131,28 @@ await test('databus offline wallet separation + migration', async () => {
   assert.equal(db.save.coins, 123);
   assert.equal(db.save.offlineCoins, beforeOffline - 500);
 
+  // Pending SSV ad intents persist, update in place, migrate and survive profile sync.
+  db.save.pendingAdIntents = [];
+  assert.equal(db.addPendingAdIntent({
+    type: 'checkin', placement: 'daily_checkin_3x', intentId: 'pi-1', winToken: '',
+    requestId: 'intent_req_1', createdAt: 100, expiresAt: 200,
+  }), true);
+  assert.equal(db.getPendingAdIntent('daily_checkin_3x').intentId, 'pi-1');
+  assert.equal(db.updatePendingAdIntent('pi-1', { requestId: 'claim_req_1' }), true);
+  assert.equal(db.getPendingAdIntent('daily_checkin_3x').requestId, 'claim_req_1');
+  assert.equal(db.addPendingAdIntent({
+    type: 'double', placement: 'win_double_coins', intentId: 'pi-2', winToken: 'wt-2',
+    requestId: 'req-2', createdAt: 101, expiresAt: 201,
+  }), true);
+  assert.equal(db.addPendingAdIntent({ type: 'double', placement: 'win_double_coins', intentId: 'bad-no-win-token' }), false);
+  const migratedPending = mod.migrateSave(db.save).pendingAdIntents;
+  assert.equal(migratedPending.length, 2);
+  assert.equal(migratedPending[1].winToken, 'wt-2');
+  db.applyServerProfile({ coins: 432 });
+  assert.equal(db.getPendingAdIntents().length, 2, 'server profile sync must not clear pending ad intents');
+  assert.equal(db.removePendingAdIntent('pi-1'), true);
+  assert.equal(db.getPendingAdIntents().length, 1);
+
   // ad daily counters roll over
   assert.equal(db.getAdDailyCount('rewarded'), 0);
   db.bumpAdDailyCount('rewarded');
@@ -518,6 +540,95 @@ await test('pending settlements replay with original requestId and survive until
   assert.equal(databus.getPendingSettlements().length, 0);
   assert.equal(network.hasSession(), true);
   assert.equal(databus.save.coins, 1700);
+});
+
+// ---------------- 3.12 pending ad intent reconciliation ----------------
+await test('pending ad intents are reconciled via status endpoint and removed only on terminal result', async () => {
+  __wxMock.reset();
+  const dbMod = await imp('core/databus.js');
+  const netMod = await imp('core/network.js');
+  const db = new dbMod.default();
+  const net = new netMod.default();
+  net.sessionToken = 'tok-ad-reconcile';
+  net.authState = 'authenticated';
+  net.online = true;
+  db.save.coins = 600;
+  db.save.pendingAdIntents = [];
+  db.addPendingAdIntent({
+    type: 'checkin', placement: 'daily_checkin_3x', intentId: 'pi-checkin',
+    requestId: 'rid-checkin', createdAt: Date.now() - 1000, expiresAt: Date.now() + 600000,
+  });
+  db.addPendingAdIntent({
+    type: 'double', placement: 'win_double_coins', intentId: 'pi-double', winToken: 'wt-pending',
+    requestId: 'rid-double', createdAt: Date.now() - 1000, expiresAt: Date.now() + 600000,
+  });
+
+  let statusMode = 'completed-checkin';
+  let queries = 0;
+  globalThis.wx.request = (opts) => {
+    const url = opts.url;
+    setTimeout(() => {
+      if (url.includes('/api/ad/intent/status')) {
+        queries += 1;
+        if (url.includes('pi-checkin')) {
+          opts.success({ statusCode: 200, data: { ok: true, completed: true, status: 'completed', placement: 'daily_checkin_3x', grantedCoins: 300, user: { coins: 900 } } });
+        } else if (statusMode === 'pending') {
+          opts.success({ statusCode: 200, data: { ok: true, completed: false, status: 'pending', placement: 'win_double_coins' } });
+        } else {
+          opts.success({ statusCode: 200, data: { ok: true, completed: false, status: 'cancelled', placement: 'win_double_coins' } });
+        }
+      } else {
+        opts.success({ statusCode: 404, data: { ok: false } });
+      }
+    }, 0);
+  };
+
+  statusMode = 'pending';
+  const first = await net.reconcilePendingAdIntents(db);
+  assert.equal(first.recovered.length, 1);
+  assert.equal(first.recovered[0].placement, 'daily_checkin_3x');
+  assert.equal(first.recovered[0].grantedCoins, 300);
+  assert.equal(first.remaining, 1, 'pending double intent is kept');
+  assert.equal(db.save.coins, 900);
+  assert.equal(db.getPendingAdIntent('daily_checkin_3x'), null);
+  assert.equal(db.getPendingAdIntent('win_double_coins').intentId, 'pi-double');
+
+  statusMode = 'cancelled';
+  const second = await net.reconcilePendingAdIntents(db);
+  assert.equal(second.recovered.length, 0);
+  assert.equal(second.remaining, 0);
+  assert.equal(db.getPendingAdIntents().length, 0, 'cancelled/expired intent is removed');
+  assert.equal(queries, 3);
+
+  // A real claim success also removes the pending record and uses its stored requestId.
+  db.addPendingAdIntent({
+    type: 'double', placement: 'win_double_coins', intentId: 'pi-claim', winToken: 'wt-claim',
+    requestId: 'rid-claim-stored', createdAt: Date.now(), expiresAt: Date.now() + 600000,
+  });
+  let claimReq = null;
+  globalThis.wx.request = (opts) => {
+    claimReq = opts;
+    setTimeout(() => opts.success({
+      statusCode: 200,
+      data: { ok: true, bonusCoins: 300, alreadyGranted: true, user: { coins: 1200 } },
+    }), 0);
+  };
+  const claimed = await net.claimDoubleWinReward(db, { winToken: 'wt-claim', adIntentId: 'pi-claim' });
+  assert.equal(claimed.ok, true);
+  assert.equal(claimReq.data.requestId, 'rid-claim-stored');
+  assert.equal(db.getPendingAdIntent('win_double_coins'), null);
+  assert.equal(db.save.coins, 1200);
+
+  // Offline transient failure keeps the record for the next foreground/network recovery.
+  db.addPendingAdIntent({
+    type: 'checkin', placement: 'daily_checkin_3x', intentId: 'pi-offline', requestId: 'rid-offline',
+    createdAt: Date.now(), expiresAt: Date.now() + 600000,
+  });
+  net.networkConnected = false;
+  globalThis.wx.request = (opts) => setTimeout(() => opts.fail({ errMsg: 'request:fail net::ERR_INTERNET_DISCONNECTED' }), 0);
+  const failed = await net.claimCheckin(db, { withAd: true, adIntentId: 'pi-offline' });
+  assert.equal(failed.ok, false);
+  assert.equal(db.getPendingAdIntent('daily_checkin_3x').intentId, 'pi-offline');
 });
 
 // ---------------- 4. AdManager ----------------
