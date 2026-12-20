@@ -15,6 +15,8 @@ const SSV_PLACEMENTS = {
 };
 const INTERSTITIAL_CLOSE_GUARD_MS = 45000;
 const REWARDED_CLOSE_GUARD_MS = 120000;
+const REWARDED_LOAD_TIMEOUT_MS = 10000;
+const INTERSTITIAL_LOAD_TIMEOUT_MS = 10000;
 
 export default class AdManager {
   /**
@@ -37,6 +39,15 @@ export default class AdManager {
     this._interstitialCloseGuardMs = Number(this.options.interstitialCloseGuardMs) > 0
       ? Number(this.options.interstitialCloseGuardMs)
       : INTERSTITIAL_CLOSE_GUARD_MS;
+    this._rewardedLoadTimeoutMs = Number(this.options.rewardedLoadTimeoutMs) > 0
+      ? Number(this.options.rewardedLoadTimeoutMs)
+      : REWARDED_LOAD_TIMEOUT_MS;
+    this._interstitialLoadTimeoutMs = Number(this.options.interstitialLoadTimeoutMs) > 0
+      ? Number(this.options.interstitialLoadTimeoutMs)
+      : INTERSTITIAL_LOAD_TIMEOUT_MS;
+    this.reconcileNotifier = typeof this.options.reconcileNotifier === 'function'
+      ? this.options.reconcileNotifier
+      : null;
     this.interstitialBgmPaused = false;
     this.lastInterstitialAt = 0;
     this.lastRewardedAt = 0;
@@ -69,6 +80,11 @@ export default class AdManager {
 
   isRealAdUnit(id) {
     return isRealAdUnitId(id);
+  }
+
+  /** 注入对账结果通知（Main 用它同步到账 toast 与场景）；传非函数等价于清空。 */
+  setReconcileNotifier(fn) {
+    this.reconcileNotifier = typeof fn === 'function' ? fn : null;
   }
 
   getAdUnitIds() {
@@ -224,13 +240,13 @@ export default class AdManager {
       return Math.max(min, Math.min(max, n));
     };
     return {
-      interstitialCooldownSec: num(merged.interstitialCooldownSec, 120, 0, 86400),
-      minLevelForInterstitial: num(merged.minLevelForInterstitial, 2, 1, 999),
-      dailyRewardedLimit: num(merged.dailyRewardedLimit, 20, 0, 100),
-      dailyInterstitialLimit: num(merged.dailyInterstitialLimit, 3, 0, 100),
-      interstitialRewardedSuppressSec: num(merged.interstitialRewardedSuppressSec, 90, 0, 86400),
-      rewardedAdCooldownSec: num(merged.rewardedAdCooldownSec, 3, 0, 600),
-      newUserProtectHours: num(merged.newUserProtectHours, 24, 0, 720),
+      interstitialCooldownSec: num(merged.interstitialCooldownSec, DEFAULT_AD_POLICY.interstitialCooldownSec, 0, 86400),
+      minLevelForInterstitial: num(merged.minLevelForInterstitial, DEFAULT_AD_POLICY.minLevelForInterstitial, 1, 999),
+      dailyRewardedLimit: num(merged.dailyRewardedLimit, DEFAULT_AD_POLICY.dailyRewardedLimit, 0, 100),
+      dailyInterstitialLimit: num(merged.dailyInterstitialLimit, DEFAULT_AD_POLICY.dailyInterstitialLimit, 0, 100),
+      interstitialRewardedSuppressSec: num(merged.interstitialRewardedSuppressSec, DEFAULT_AD_POLICY.interstitialRewardedSuppressSec, 0, 86400),
+      rewardedAdCooldownSec: num(merged.rewardedAdCooldownSec, DEFAULT_AD_POLICY.rewardedAdCooldownSec, 0, 600),
+      newUserProtectHours: num(merged.newUserProtectHours, DEFAULT_AD_POLICY.newUserProtectHours, 0, 720),
     };
   }
 
@@ -300,6 +316,50 @@ export default class AdManager {
     }, delayMs || 350);
   }
 
+  /** CLOSE_TIMEOUT 后不取消 intent，转为向后端对账；结果交给 notifier，失败/缺失时静默。 */
+  triggerPendingAdReconcile() {
+    if (!this.network || typeof this.network.reconcilePendingAdIntents !== 'function') return;
+    let pending = null;
+    try {
+      pending = this.network.reconcilePendingAdIntents(this.databus);
+    } catch (e) {
+      return;
+    }
+    Promise.resolve(pending).then((result) => {
+      if (typeof this.reconcileNotifier !== 'function') return;
+      try {
+        this.reconcileNotifier(result);
+      } catch (e) {
+        // notifier 异常不影响广告 UI
+      }
+    }).catch(() => {});
+  }
+
+  /** 带超时的原始 load：成功/失败/超时都 resolve 布尔值，且 load 提前 settle 时清理定时器。 */
+  loadRawAdWithTimeout(ad, timeoutMs) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(ok);
+      };
+      timer = setTimeout(() => finish(false), timeoutMs);
+      try {
+        Promise.resolve()
+          .then(() => ad.load())
+          .then(() => finish(true), () => finish(false));
+      } catch (e) {
+        finish(false);
+      }
+    });
+  }
+
   loadRewarded() {
     const ad = this.rewardedAd;
     if (!ad || !ad.load) return Promise.resolve(false);
@@ -309,18 +369,25 @@ export default class AdManager {
     if (this.rewardedReady && this.rewardedState === 'ready') return Promise.resolve(true);
 
     this.rewardedState = 'loading';
-    this.rewardedLoadPromise = Promise.resolve()
-      .then(() => ad.load())
-      .then(() => {
+    this.rewardedLoadPromise = this.loadRawAdWithTimeout(ad, this._rewardedLoadTimeoutMs)
+      .then((ok) => {
         this.rewardedLoadPromise = null;
         if (this.rewardedAd !== ad) return false;
-        if (this.rewardedState !== 'showing') {
-          this.rewardedReady = true;
-          this.rewardedState = 'ready';
+        if (ok) {
+          if (this.rewardedState !== 'showing') {
+            this.rewardedReady = true;
+            this.rewardedState = 'ready';
+          }
+          this.rewardedRetryCount = 0;
+          this.clearRetryTimer('rewarded');
+          return true;
         }
-        this.rewardedRetryCount = 0;
-        this.clearRetryTimer('rewarded');
-        return true;
+        if (this.rewardedState !== 'showing') {
+          this.rewardedReady = false;
+          this.rewardedState = 'failed';
+        }
+        this.scheduleRewardedRetry();
+        return false;
       })
       .catch(() => {
         this.rewardedLoadPromise = null;
@@ -344,17 +411,23 @@ export default class AdManager {
     if (this.interstitialReady && this.interstitialState === 'ready') return Promise.resolve(true);
 
     this.interstitialState = 'loading';
-    this.interstitialLoadPromise = Promise.resolve()
-      .then(() => iad.load())
-      .then(() => {
+    this.interstitialLoadPromise = this.loadRawAdWithTimeout(iad, this._interstitialLoadTimeoutMs)
+      .then((ok) => {
         this.interstitialLoadPromise = null;
         if (this.interstitialAd !== iad) return false;
-        this.interstitialReady = true;
-        if (this.interstitialState !== 'showing') this.interstitialState = 'ready';
-        this.interstitialRetryCount = 0;
-        this.clearRetryTimer('interstitial');
-        this.reportTelemetry('post_level_interstitial', 'load_success');
-        return true;
+        if (ok) {
+          this.interstitialReady = true;
+          if (this.interstitialState !== 'showing') this.interstitialState = 'ready';
+          this.interstitialRetryCount = 0;
+          this.clearRetryTimer('interstitial');
+          this.reportTelemetry('post_level_interstitial', 'load_success');
+          return true;
+        }
+        this.interstitialReady = false;
+        if (this.interstitialState !== 'showing') this.interstitialState = 'failed';
+        this.reportTelemetry('post_level_interstitial', 'load_error');
+        this.scheduleInterstitialRetry();
+        return false;
       })
       .catch(() => {
         this.interstitialLoadPromise = null;
@@ -487,12 +560,14 @@ export default class AdManager {
         },
         onError: () => {
           if (this.interstitialAd !== iad) return;
-          this.interstitialReady = false;
-          if (this.interstitialState !== 'showing') {
-            this.interstitialState = 'failed';
-          } else {
-            this.resumeBgmAfterInterstitial();
+          if (this.interstitialState === 'showing') {
+            // 展示中报错：不打断 showing（关闭回调/close-guard 仍负责收尾），只标记未就绪。
+            this.interstitialReady = false;
+            this.reportTelemetry('post_level_interstitial', 'error_while_showing');
+            return;
           }
+          this.interstitialReady = false;
+          this.interstitialState = 'failed';
           this.reportTelemetry('post_level_interstitial', 'load_error');
           this.scheduleInterstitialRetry();
         },
@@ -756,13 +831,16 @@ export default class AdManager {
       } else {
         this.scheduleRewardedReload(350);
       }
-      if (payload.adIntentId) {
+      const closeTimeout = reason === 'CLOSE_TIMEOUT';
+      if (payload.adIntentId && !closeTimeout) {
         const cancelReason = outcome === 'load_fail'
           ? 'load_fail'
-          : (reason === 'CLOSE_TIMEOUT' ? 'timeout' : 'user_skipped');
+          : 'user_skipped';
         this.discardPendingAdIntent(payload.adIntentId, cancelReason);
       }
       if (onCancel) onCancel(reason || 'SKIPPED');
+      // 关闭确认超时不代表用户放弃：保留本地 pending intent，交给后端对账/SSV 结果。
+      if (closeTimeout) this.triggerPendingAdReconcile();
     };
 
     const finishSuccess = () => {
@@ -845,10 +923,10 @@ export default class AdManager {
     showOnce().then(armCloseGuard).catch(() => {
       if (settled || sessionId !== this.rewardedSessionId) return undefined;
       this.rewardedReady = false;
-      return Promise.resolve()
-        .then(() => ad.load())
-        .then(() => {
+      return this.loadRawAdWithTimeout(ad, this._rewardedLoadTimeoutMs)
+        .then((ok) => {
           if (settled || sessionId !== this.rewardedSessionId) return undefined;
+          if (!ok) throw new Error('rewarded load failed or timed out');
           this.rewardedReady = true;
           applySsvAgain();
           return ad.show().then(armCloseGuard);

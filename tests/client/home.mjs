@@ -329,6 +329,125 @@ await test('HomeScene renders leaderboard/daily/almanac/wardrobe across auth sta
   }
 });
 
+await test('HomeScene wardrobe trial: active trial skin not clickable, idle trial starts one ad', async () => {
+  const db = new DataBus();
+  db.trialSkinId = null;
+  const adManager = makeAdManager();
+  const scene = new HomeScene(db, makeNetwork('online', []), adManager, audio, () => {}, () => {});
+  scene.modal = 'wardrobe';
+  scene.render(fakeCtx);
+  const idle = scene.hitboxes.trialSkins[0];
+  assert.ok(idle, 'unowned skin offers trial entry when rewarded ad is ready');
+  const trialId = idle.skin.id;
+  const point = { x: idle.x + idle.w / 2, y: idle.y + idle.h / 2 };
+
+  // 当前正在试用该皮肤：仍渲染“试用中”，但不进入可点击热区
+  db.trialSkinId = trialId;
+  scene.render(fakeCtx);
+  assert.equal(scene.hitboxes.trialSkins.some((x) => x.skin.id === trialId), false,
+    'active trial skin excluded from trialSkins hitboxes');
+  scene.handleTap(point.x, point.y);
+  assert.equal(adManager.calls.length, 0, 'tapping active trial button must not trigger a rewarded ad');
+  assert.equal(db.trialSkinId, trialId);
+
+  // 防御：即使残留了旧热区，handleTap 也不应重复触发广告
+  scene.hitboxes.trialSkins.push({ x: idle.x, y: idle.y, w: idle.w, h: idle.h, skin: idle.skin });
+  scene.handleTap(point.x, point.y);
+  assert.equal(adManager.calls.length, 0, 'handleTap guard blocks stale active-trial hitbox');
+
+  // 未处于试用：点击一次只触发一次 skin_trial_<id>
+  db.trialSkinId = null;
+  adManager.calls.length = 0;
+  scene.render(fakeCtx);
+  const again = scene.hitboxes.trialSkins.find((x) => x.skin.id === trialId);
+  assert.ok(again, 'idle trial entry is clickable');
+  scene.handleTap(again.x + again.w / 2, again.y + again.h / 2);
+  assert.equal(adManager.calls.length, 1);
+  assert.equal(adManager.calls[0].placement, `skin_trial_${trialId}`);
+  adManager.calls[0].onReward({});
+  assert.equal(db.trialSkinId, trialId);
+
+  // 文案：ready 用“看视频试用”，加载失败/加载中用适配 w=72 的紧凑合规文案
+  const labels = [];
+  fakeCtx.fillText = function (text) { labels.push(String(text)); };
+  try {
+    db.trialSkinId = null;
+    adManager.available = false;
+    adManager.canOfferRewarded = () => true;
+    adManager.isRewardedLoading = () => false;
+    scene.render(fakeCtx);
+    assert.ok(labels.includes('点击看广告'), 'ad failed (non-compact would be 点击加载广告) uses compact label');
+    assert.equal(labels.includes('点击加载广告'), false, 'long ad label must not be drawn on the w=72 trial button');
+    assert.ok(scene.hitboxes.trialSkins.some((x) => x.skin.id === trialId), 'failed ad keeps trial entry clickable for retry');
+    adManager.isRewardedLoading = () => true;
+    labels.length = 0;
+    scene.render(fakeCtx);
+    assert.ok(labels.includes('广告加载中'), 'ad loading uses compact label');
+    assert.equal(labels.includes('广告加载中...'), false, 'long loading label must not be drawn on the w=72 trial button');
+
+    adManager.available = true;
+    delete adManager.canOfferRewarded;
+    delete adManager.isRewardedLoading;
+    db.trialSkinId = trialId;
+    labels.length = 0;
+    scene.render(fakeCtx);
+    assert.ok(labels.includes('试用中'), 'active trial still renders 试用中 appearance');
+    assert.equal(scene.hitboxes.trialSkins.some((x) => x.skin.id === trialId), false,
+      'active trial row is not clickable even with ad ready');
+  } finally {
+    delete fakeCtx.fillText;
+    db.trialSkinId = null;
+  }
+});
+
+await test('HomeScene pending checkin sync: terminal intent shows retry toast instead of recovered', async () => {
+  const db = new DataBus();
+  db.save.pendingAdIntents = [];
+  db.save.lastCheckinDate = '';
+  db.applyServerProfile({ coins: 900 });
+  const calls = [];
+  const net = makeNetwork('online', calls);
+  db.addPendingAdIntent({
+    type: 'checkin',
+    placement: 'daily_checkin_3x',
+    intentId: 'intent-term-h1',
+    winToken: '',
+    requestId: 'chk_term',
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 600000,
+  });
+  let reconcileCalls = 0;
+  net.reconcilePendingAdIntents = async (databus) => {
+    reconcileCalls += 1;
+    databus.removePendingAdIntent('intent-term-h1');
+    return {
+      ok: true,
+      recovered: [],
+      terminal: [{ intentId: 'intent-term-h1', placement: 'daily_checkin_3x', status: 'expired' }],
+      remaining: 0,
+    };
+  };
+  const adManager = makeAdManager();
+  const scene = new HomeScene(db, net, adManager, audio, () => {}, () => {});
+  scene.modal = 'daily';
+  scene.dailyTab = 'daily';
+  scene.render(fakeCtx);
+  const b = scene.hitboxes.dailyClaimAd;
+  assert.ok(b, 'pending checkin ad entry remains visible for sync');
+  __wxMock.toasts.length = 0;
+  const coinsBefore = db.save.coins;
+  scene.handleTap(b.x + b.w / 2, b.y + b.h / 2);
+  await sleep(10);
+  assert.equal(adManager.calls.length, 0, 'sync-state tap must not start another ad');
+  assert.equal(reconcileCalls, 1);
+  assert.equal(db.save.coins, coinsBefore, 'terminal cleanup must not credit coins locally');
+  assert.equal(db.getPendingAdIntent('daily_checkin_3x'), null, 'terminal intent cleared');
+  assert.ok(__wxMock.toasts.some((t) => String(t.title) === '该广告奖励已失效，请重新尝试'),
+    'terminal cleanup prompts the user to retry');
+  assert.equal(__wxMock.toasts.some((t) => String(t.title) === '广告奖励已到账'), false,
+    'terminal cleanup must not claim the reward arrived');
+});
+
 const failed = results.filter((r) => r[0] === 'FAIL');
 console.log(`\n=== ${results.length - failed.length}/${results.length} passed ===`);
 if (failed.length) {

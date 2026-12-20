@@ -189,6 +189,23 @@ async function getProfile(ctx, token) {
   return r.data.user;
 }
 
+async function waitForJsonFile(file, predicate, timeoutMs = 2500) {
+  const start = Date.now();
+  for (;;) {
+    try {
+      const raw = fs.readFileSync(file, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (predicate(parsed, raw)) return { raw, parsed };
+    } catch (e) {
+      // Missing file or a partially written temp file: keep polling.
+    }
+    if (Date.now() - start >= timeoutMs) {
+      throw new Error(`timed out waiting for persisted state in ${file}`);
+    }
+    await delay(25);
+  }
+}
+
 test('production config fails closed until WeChat SSV credentials are present', () => {
   const base = {
     NODE_ENV: 'production',
@@ -400,6 +417,254 @@ test('SSV reward commits durably before is_valid: failure returns 500 and rolls 
     assert.equal((await getProfile(ctx2, token2)).coins, 620, 'restart + duplicate callback cannot double-pay');
   } finally {
     await ctx2.cleanup();
+    fs.rmSync(temp.dir, { recursive: true, force: true });
+  }
+});
+
+test('SSV failure with a pending normal save restores local state and the scheduled save persists prior progress', async () => {
+  const temp = makeTempFile();
+  let failNextCommit = false;
+  const beforeCommit = () => {
+    if (failNextCommit) {
+      failNextCommit = false;
+      throw new Error('injected disk full');
+    }
+  };
+  const ctx = await startTestServer({ dataFile: temp.file, beforeCommit });
+  try {
+    const token = await loginAs(ctx, 'ssv_pending_user', '待保存萝卜');
+    const intent = await createAdIntent(ctx, token, 'daily_checkin_3x', 'intent-pending-save');
+    assert.equal(intent.status, 200);
+    const intentId = intent.data.intentId;
+    const normalCheckin = await post(ctx, '/api/checkin', token, { requestId: 'normal-checkin-before-ssv' });
+    assert.equal(normalCheckin.status, 200);
+    assert.equal(normalCheckin.data.user.coins, 420);
+    ctx.server.flushSaveSync();
+    const baseline = JSON.parse(fs.readFileSync(ctx.file, 'utf8'));
+    assert.equal(baseline.users.ssv_pending_user.coins, 420);
+    assert.equal(baseline.users.ssv_pending_user.lastCheckinDate, getTodayStr());
+    assert.equal(baseline.adIntents[intentId].status, 'pending');
+
+    const payload = ssvPayload(intentId, 'ssv_pending_user', 'daily_checkin_3x', 'txn-pending-fail');
+    // A normal request leaves debounced (300ms) unsaved state, then the SSV
+    // callback flushes and hits the injected failure.
+    failNextCommit = true;
+    const adEvent = await post(ctx, '/api/ad-event', token, { placement: 'battle_revive', outcome: 'rewarded' });
+    assert.equal(adEvent.status, 200);
+    const failed = await ssvReward(ctx, payload);
+    assert.equal(failed.status, 500);
+    assert.equal(failed.data.code, 'SSV_PERSIST_FAILED');
+
+    // Wait for the scheduled save without issuing more requests, so the file
+    // can only contain state that the pending timer persisted.
+    const { raw: rawAfterFail, parsed: savedAfterFail } = await waitForJsonFile(
+      ctx.file,
+      (data) => Array.isArray(data.adEvents)
+        && data.adEvents.some((ev) => ev.placement === 'battle_revive' && ev.outcome === 'rewarded')
+    );
+    assert.equal(rawAfterFail, JSON.stringify(JSON.parse(rawAfterFail)), 'saved data uses compact JSON');
+    assert.equal(/\n\s+"/.test(rawAfterFail), false, 'saved data must not contain pretty-print indentation');
+    assert.equal(savedAfterFail.users.ssv_pending_user.coins, 420, 'failed SSV reward is rolled back on disk');
+    assert.equal(savedAfterFail.users.ssv_pending_user.lastCheckinDate, getTodayStr());
+    assert.equal(savedAfterFail.users.ssv_pending_user.lastAdCheckinDate, '', 'rollback clears lastAdCheckinDate');
+    assert.equal(savedAfterFail.users.ssv_pending_user.adRewardDate, '', 'rollback clears adRewardDate');
+    assert.equal(savedAfterFail.users.ssv_pending_user.ledger.length, 1);
+    assert.equal(savedAfterFail.users.ssv_pending_user.ledger[0].type, 'daily_checkin');
+    assert.equal(savedAfterFail.users.ssv_pending_user.ledger[0].meta.withAd, false);
+    assert.equal(savedAfterFail.adIntents[intentId].status, 'pending');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(savedAfterFail.adIntents[intentId], 'rewardDay'),
+      false,
+      'intent.rewardDay added inside the failed callback must be removed'
+    );
+    assert.equal(savedAfterFail.adTransactions['txn-pending-fail'], undefined);
+    const today = getTodayStr();
+    // The day bucket already existed (created by earlier metric bumps), with
+    // empty bucket objects; rollback restores them to empty, not to mutated.
+    assert.deepEqual(savedAfterFail.metrics.days[today].ssvRewards, {}, 'metrics added by the failed callback are rolled back');
+    assert.deepEqual(savedAfterFail.metrics.days[today].ssvCoins, {});
+    assert.equal(savedAfterFail.metrics.days[today].adEvents['battle_revive|rewarded'], 1,
+      'the pending normal request state is persisted by the scheduled save');
+
+    // Memory was restored too.
+    const profileAfterFail = await getProfile(ctx, token);
+    assert.equal(profileAfterFail.coins, 420);
+    assert.equal(profileAfterFail.checkinStreak, 1);
+    const intentAfterFail = await reqJson(
+      ctx.baseUrl,
+      `/api/ad/intent/status?intentId=${encodeURIComponent(intentId)}`,
+      { token }
+    );
+    assert.equal(intentAfterFail.status, 200);
+    assert.equal(intentAfterFail.data.status, 'pending');
+    assert.equal(intentAfterFail.data.completed, false);
+    assert.equal(intentAfterFail.data.grantedCoins, undefined);
+
+    // Retrying the same transaction after storage recovers pays exactly once
+    // and the file is already durable when the 200 response is sent.
+    const accepted = await ssvReward(ctx, payload);
+    assert.equal(accepted.status, 200);
+    assert.deepEqual(accepted.data, { is_valid: true });
+    const rawAfterAck = fs.readFileSync(ctx.file, 'utf8');
+    assert.equal(rawAfterAck, JSON.stringify(JSON.parse(rawAfterAck)), 'saved data uses compact JSON');
+    assert.equal(/\n\s+"/.test(rawAfterAck), false, 'saved data must not contain pretty-print indentation');
+    const savedAfterAck = JSON.parse(rawAfterAck);
+    assert.equal(savedAfterAck.users.ssv_pending_user.coins, 620);
+    assert.equal(savedAfterAck.users.ssv_pending_user.lastAdCheckinDate, today);
+    assert.equal(savedAfterAck.users.ssv_pending_user.adRewardDate, today);
+    assert.equal(savedAfterAck.users.ssv_pending_user.adRewardCounts.daily_checkin_3x, 1);
+    assert.equal(savedAfterAck.users.ssv_pending_user.ledger.length, 2);
+    assert.equal(savedAfterAck.users.ssv_pending_user.ledger[1].type, 'daily_checkin');
+    assert.equal(savedAfterAck.users.ssv_pending_user.ledger[1].meta.withAd, true);
+    assert.equal(savedAfterAck.adIntents[intentId].status, 'completed');
+    assert.equal(savedAfterAck.adIntents[intentId].rewardDay, today);
+    assert.equal(savedAfterAck.adIntents[intentId].transactionId, 'txn-pending-fail');
+    assert.ok(savedAfterAck.adTransactions['txn-pending-fail']);
+    assert.equal(savedAfterAck.metrics.days[today].ssvRewards.daily_checkin_3x, 1);
+    assert.equal(savedAfterAck.metrics.days[today].ssvCoins.daily_checkin_3x, 200);
+    assert.equal((await getProfile(ctx, token)).coins, 620, 'retry pays the top-up exactly once');
+  } finally {
+    await ctx.cleanup();
+    fs.rmSync(temp.dir, { recursive: true, force: true });
+  }
+});
+
+test('SSV failure rollback removes metrics containers that did not exist and restores user logs exactly', async () => {
+  const temp = makeTempFile();
+  const today = getTodayStr();
+  const now = Date.now();
+  const intentId = 'preseeded-ssv-intent';
+  const seedLedger = [
+    { type: 'seed_entry', deltaCoins: 5, meta: { note: 'seed' }, ts: 111 },
+    { type: 'seed_entry_2', deltaCoins: 7, meta: { note: 'keep' }, ts: 222 },
+  ];
+  fs.writeFileSync(temp.file, JSON.stringify({
+    currentWeekKey: getWeekKey(),
+    users: {
+      ssv_preseed_user: {
+        openId: 'ssv_preseed_user',
+        nickname: '预置萝卜',
+        coins: 320,
+        weekKey: getWeekKey(),
+        lastCheckinDate: '',
+        lastAdCheckinDate: '',
+        checkinStreak: 3,
+        adRewardDate: '',
+        adRewardCounts: { win_double_coins: 2 },
+        ledger: seedLedger,
+        updatedAt: 12345,
+      },
+    },
+    runs: {},
+    winTokens: {},
+    adEvents: [],
+    weeklyHistory: {},
+    adIntents: {
+      [intentId]: {
+        intentId,
+        openId: 'ssv_preseed_user',
+        placement: 'daily_checkin_3x',
+        winToken: '',
+        createdDay: today,
+        createdAt: now,
+        expiresAt: now + 10 * 60 * 1000,
+        status: 'pending',
+        transactionId: '',
+        grantedCoins: 0,
+      },
+    },
+    adTransactions: {},
+    metrics: {},
+    levelSessions: {},
+    riskEvents: [],
+  }), 'utf8');
+
+  let failNextCommit = false;
+  const beforeCommit = () => {
+    if (failNextCommit) {
+      failNextCommit = false;
+      throw new Error('injected disk full');
+    }
+  };
+  const ctx = await startTestServer({ dataFile: temp.file, beforeCommit });
+  try {
+    const payload = ssvPayload(intentId, 'ssv_preseed_user', 'daily_checkin_3x', 'txn-preseed-fail');
+    failNextCommit = true;
+    const failed = await ssvReward(ctx, payload);
+    assert.equal(failed.status, 500);
+    assert.equal(failed.data.code, 'SSV_PERSIST_FAILED');
+
+    // The failed callback scheduled a rollback save; wait for it, then inspect
+    // both the file (compact JSON) and memory.
+    const { raw: rawAfterFail, parsed: savedAfterFail } = await waitForJsonFile(
+      ctx.file,
+      (data) => data.users && data.users.ssv_preseed_user
+    );
+    assert.equal(rawAfterFail, JSON.stringify(JSON.parse(rawAfterFail)), 'saved data uses compact JSON');
+    assert.equal(/\n\s+"/.test(rawAfterFail), false, 'saved data must not contain pretty-print indentation');
+    assert.deepEqual(savedAfterFail.metrics, {}, 'metrics.days created by the failed callback must be deleted');
+    assert.equal(Object.prototype.hasOwnProperty.call(savedAfterFail.metrics, 'days'), false);
+    const u = savedAfterFail.users.ssv_preseed_user;
+    assert.equal(u.coins, 320);
+    assert.equal(u.checkinStreak, 3);
+    assert.equal(u.lastCheckinDate, '');
+    assert.equal(u.lastAdCheckinDate, '');
+    assert.equal(u.adRewardDate, '');
+    assert.deepEqual(u.adRewardCounts, { win_double_coins: 2 });
+    assert.deepEqual(u.ledger, seedLedger);
+    assert.equal(u.updatedAt, 12345);
+    const savedIntent = savedAfterFail.adIntents[intentId];
+    assert.equal(savedIntent.status, 'pending');
+    assert.equal(savedIntent.grantedCoins, 0);
+    assert.equal(savedIntent.totalCoins, undefined);
+    assert.equal(savedIntent.transactionId, '');
+    assert.equal(Object.prototype.hasOwnProperty.call(savedIntent, 'rewardDay'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(savedIntent, 'completedAt'), false);
+    assert.deepEqual(savedAfterFail.adTransactions, {});
+
+    // In-memory state agrees with the rolled-back file.
+    const token = await loginAs(ctx, 'ssv_preseed_user', '预置萝卜');
+    const profileAfterFail = await getProfile(ctx, token);
+    assert.equal(profileAfterFail.coins, 320);
+    assert.equal(profileAfterFail.checkinStreak, 3);
+    assert.equal(profileAfterFail.lastCheckinDate, '');
+    const intentAfterFail = await reqJson(
+      ctx.baseUrl,
+      `/api/ad/intent/status?intentId=${encodeURIComponent(intentId)}`,
+      { token }
+    );
+    assert.equal(intentAfterFail.status, 200);
+    assert.equal(intentAfterFail.data.status, 'pending');
+    assert.equal(intentAfterFail.data.completed, false);
+
+    // Retry the same transaction: pays once, and the day bucket (deleted on
+    // rollback because it never existed) is recreated and durable on 200.
+    const accepted = await ssvReward(ctx, payload);
+    assert.equal(accepted.status, 200);
+    assert.deepEqual(accepted.data, { is_valid: true });
+    const rawAfterAck = fs.readFileSync(ctx.file, 'utf8');
+    assert.equal(rawAfterAck, JSON.stringify(JSON.parse(rawAfterAck)), 'saved data uses compact JSON');
+    const savedAfterAck = JSON.parse(rawAfterAck);
+    const u2 = savedAfterAck.users.ssv_preseed_user;
+    assert.equal(u2.coins, 620);
+    assert.equal(u2.checkinStreak, 4);
+    assert.equal(u2.lastCheckinDate, today);
+    assert.equal(u2.lastAdCheckinDate, today);
+    assert.equal(u2.adRewardDate, today);
+    assert.deepEqual(u2.adRewardCounts, { daily_checkin_3x: 1 });
+    assert.equal(u2.ledger.length, 3);
+    assert.equal(u2.ledger[2].type, 'daily_checkin');
+    assert.equal(u2.ledger[2].deltaCoins, 300);
+    assert.equal(savedAfterAck.adIntents[intentId].status, 'completed');
+    assert.equal(savedAfterAck.adIntents[intentId].rewardDay, today);
+    assert.equal(savedAfterAck.adIntents[intentId].grantedCoins, 300);
+    assert.equal(savedAfterAck.adIntents[intentId].totalCoins, 300);
+    assert.ok(savedAfterAck.adTransactions['txn-preseed-fail']);
+    assert.equal(savedAfterAck.metrics.days[today].ssvRewards.daily_checkin_3x, 1);
+    assert.equal(savedAfterAck.metrics.days[today].ssvCoins.daily_checkin_3x, 300);
+    assert.equal((await getProfile(ctx, token)).coins, 620, 'retry pays exactly once');
+  } finally {
+    await ctx.cleanup();
     fs.rmSync(temp.dir, { recursive: true, force: true });
   }
 });
@@ -623,6 +888,14 @@ test('ad intents are user-bound, supersedable, expiring, and daily-limited', asy
     const intent = await createAdIntent(expiringCtx, token, 'daily_checkin_3x', 'intent-expire');
     assert.equal(intent.status, 200);
     await delay(80);
+    const expiredStatus = await reqJson(
+      expiringCtx.baseUrl,
+      `/api/ad/intent/status?intentId=${encodeURIComponent(intent.data.intentId)}`,
+      { token }
+    );
+    assert.equal(expiredStatus.status, 200, 'expired intents stay queryable until retention');
+    assert.equal(expiredStatus.data.status, 'expired');
+    assert.equal(expiredStatus.data.completed, false);
     const expiredCheckin = await post(expiringCtx, '/api/checkin', token, {
       withAd: true,
       adIntentId: intent.data.intentId,
@@ -639,6 +912,52 @@ test('ad intents are user-bound, supersedable, expiring, and daily-limited', asy
     assert.equal((await getProfile(expiringCtx, token)).coins, 320);
   } finally {
     await expiringCtx.cleanup();
+  }
+});
+
+test('ad intent create rate limit survives TTL expiry and pruning', async () => {
+  const ctx = await startTestServer({ adIntentTtlMs: 40 });
+  try {
+    const token = await loginAs(ctx, 'intent_rate_ttl_user', '频控过期用户');
+    const created = [];
+    for (let i = 1; i <= 5; i++) {
+      const r = await createAdIntent(ctx, token, 'daily_checkin_3x', `intent-rate-ttl-${i}`);
+      assert.equal(r.status, 200, `intent ${i} should be allowed: ${JSON.stringify(r.data)}`);
+      created.push(r.data.intentId);
+    }
+    await delay(80);
+    // The last intent is now past its TTL; the next request prunes it to
+    // status='expired' and retains it (no deletion, no 404). Earlier pending
+    // intents were superseded by the later creates and are retained as well.
+    const status = await reqJson(
+      ctx.baseUrl,
+      `/api/ad/intent/status?intentId=${encodeURIComponent(created[4])}`,
+      { token }
+    );
+    assert.equal(status.status, 200);
+    assert.equal(status.data.status, 'expired');
+    assert.equal(status.data.completed, false);
+
+    const overRate = await createAdIntent(ctx, token, 'daily_checkin_3x', 'intent-rate-ttl-6');
+    assert.equal(overRate.status, 429, 'expired/pruned intents must not reset the create rate limit');
+    assert.equal(overRate.data.code, 'AD_INTENT_RATE_LIMIT');
+    assert.equal(overRate.data.layer, 'minute');
+    assert.equal(overRate.data.retryAfterMs, 60 * 1000);
+
+    ctx.server.flushSaveSync();
+    const saved = JSON.parse(fs.readFileSync(ctx.file, 'utf8'));
+    for (const id of created) {
+      assert.ok(saved.adIntents[id], 'expired/superseded intent is retained until the retention window');
+      // Earlier creates are superseded, or already expired if the TTL elapsed
+      // between requests on a slow run; either way they must not be deleted.
+      assert.ok(['superseded', 'expired'].includes(saved.adIntents[id].status));
+    }
+    assert.equal(saved.adIntents[created[4]].status, 'expired');
+    assert.equal(saved.users.intent_rate_ttl_user.adIntentCreateLog.daily_checkin_3x.length, 5,
+      'only the 5 successful creates are logged; the rejected 6th is not');
+    assert.equal(JSON.stringify(saved).includes('intent-rate-ttl-6'), false);
+  } finally {
+    await ctx.cleanup();
   }
 });
 
@@ -1234,7 +1553,7 @@ test('endless runs enforce server-side waves, replay rejection, and weekly-heigh
   }
 });
 
-test('security state persists, expired ad intents are pruned, and risk events never contain secrets', async () => {
+test('security state persists, expired ad intents are retained as expired, and risk events never contain secrets', async () => {
   const ctx = await startTestServer({
     levelMinClearMs: 5000,
     endlessMinWaveMs: 5000,
@@ -1285,7 +1604,11 @@ test('security state persists, expired ad intents are pruned, and risk events ne
     assert.ok(saved.adIntents && typeof saved.adIntents === 'object');
     assert.ok(saved.adTransactions && typeof saved.adTransactions === 'object');
     assert.ok(saved.levelSessions && typeof saved.levelSessions === 'object');
-    assert.equal(saved.adIntents[intentId], undefined);
+    // Expired pending intents are retained as status='expired' until the
+    // retention window (expiresAt + 24h) passes, instead of being deleted.
+    assert.ok(saved.adIntents[intentId], 'expired intent must still be persisted before retention');
+    assert.equal(saved.adIntents[intentId].status, 'expired');
+    assert.ok(Number(saved.adIntents[intentId].expiredAt) > 0, 'expiry timestamp is recorded');
 
     // Analytics counters are written into the persisted data and are reportable offline.
     const today = getTodayStr();

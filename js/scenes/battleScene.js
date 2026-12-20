@@ -2464,10 +2464,23 @@ export default class BattleScene {
           }
           if (this.network && typeof this.network.reconcilePendingAdIntents === 'function') {
             Promise.resolve(this.network.reconcilePendingAdIntents(this.databus)).then((result) => {
-              if (result && Array.isArray(result.recovered) && result.recovered.length) {
+              if (!result) return;
+              if (Array.isArray(result.recovered) && result.recovered.length) {
                 this.onAdRewardsReconciled(result);
                 if (typeof wx !== 'undefined' && wx.showToast) {
                   wx.showToast({ title: '广告奖励已到账', icon: 'none', duration: 1600 });
+                }
+                return;
+              }
+              const terminal = Array.isArray(result.terminal) ? result.terminal : [];
+              for (let i = 0; i < terminal.length; i++) {
+                const item = terminal[i];
+                if (item && item.placement === 'win_double_coins') {
+                  this.doubleMessage = '该广告奖励已失效，请重新尝试';
+                  if (typeof wx !== 'undefined' && wx.showToast) {
+                    wx.showToast({ title: '该广告奖励已失效，请重新尝试', icon: 'none', duration: 1600 });
+                  }
+                  break;
                 }
               }
             }).catch(() => {});

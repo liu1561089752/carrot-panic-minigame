@@ -486,6 +486,69 @@ await test('BattleScene endless offline: explicit not-ranked message + offline w
   scene.render(fakeCtx);
 });
 
+await test('BattleScene pending double sync: terminal intent shows retry toast without crediting coins', async () => {
+  const fakeNet = {
+    online: true,
+    hasSession: () => true,
+    makeRequestId: (p) => `${p}_term`,
+    startLevel: async () => ({ ok: true, levelToken: 'ltok-term' }),
+    completeLevel: async (databus) => {
+      databus.applyServerProfile({ coins: 700 });
+      return {
+        ok: true, firstClear: true, rewardCoins: 180, winToken: 'wtok-term',
+        stars: 2, goldenCarrot: false, allClear: false, user: { coins: 700 },
+      };
+    },
+    claimDoubleWinReward: async () => ({ ok: false }),
+    reconcilePendingAdIntents: async (databus) => {
+      databus.removePendingAdIntent('intent-term');
+      return {
+        ok: true,
+        recovered: [],
+        terminal: [{ intentId: 'intent-term', placement: 'win_double_coins', status: 'expired' }],
+        remaining: 0,
+      };
+    },
+    refreshProfile: async () => ({ ok: true }),
+    startEndlessRun: async () => ({ ok: false }),
+    reportEndlessWave: async () => ({ ok: true }),
+    finishEndlessRun: async () => ({ ok: true }),
+  };
+  const adManager = makeAdManager();
+  const scene = new BattleScene(2, db, fakeNet, adManager, audio, () => {}, () => {}, {});
+  scene.carrot.hp = scene.carrot.maxHp - 3;
+  scene.triggerWin();
+  await scene.levelCompletePromise;
+  assert.equal(scene.completionState, 'confirmed');
+  assert.equal(scene.winToken, 'wtok-term');
+
+  db.save.pendingAdIntents = [];
+  db.addPendingAdIntent({
+    type: 'double',
+    placement: 'win_double_coins',
+    intentId: 'intent-term',
+    winToken: 'wtok-term',
+    requestId: 'dbl_term',
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 600000,
+  });
+  scene.render(fakeCtx);
+  const b = scene.uiHitboxes.doubleBtn;
+  assert.ok(b, 'pending double ad keeps sync button visible');
+  __wxMock.toasts.length = 0;
+  const coinsBefore = db.save.coins;
+  scene.handleTap(b.x + b.w / 2, b.y + b.h / 2);
+  await sleep(10);
+  assert.equal(adManager.showRewardedCalls.length, 0, 'terminal cleanup must not start another ad');
+  assert.equal(scene.doubleClaimed, false, 'terminal cleanup must not mark double as claimed');
+  assert.equal(scene.doubleAwardedCoins, 0, 'terminal cleanup must not grant local double coins');
+  assert.equal(db.save.coins, coinsBefore, 'terminal cleanup must not credit coins locally');
+  assert.equal(scene.doubleMessage, '该广告奖励已失效，请重新尝试');
+  assert.ok(__wxMock.toasts.some((t) => String(t.title) === '该广告奖励已失效，请重新尝试'),
+    'terminal cleanup shows retry toast');
+  assert.equal(db.getPendingAdIntent('win_double_coins'), null, 'terminal pending intent cleared by reconcile');
+});
+
 const failed = results.filter((r) => r[0] === 'FAIL');
 console.log(`\n=== ${results.length - failed.length}/${results.length} passed ===`);
 if (failed.length) {

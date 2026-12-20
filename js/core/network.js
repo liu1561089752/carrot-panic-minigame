@@ -885,18 +885,21 @@ export default class NetworkClient {
   /**
    * 对账持久化的广告 intent：完成则同步 profile 并移除；已取消/过期/被替代则清理；
    * 仍在等待 SSV 回调则保留。返回 recovered 供 UI 更新到账态与轻提示。
+   * 冻结返回契约：{ ok, recovered, terminal: [{ intentId, placement, status }], remaining }，
+   * status 仅 cancelled / expired / superseded / failed / not_found / forbidden。
    */
   reconcilePendingAdIntents(databus) {
     if (!databus || typeof databus.getPendingAdIntents !== 'function') {
-      return Promise.resolve({ ok: true, recovered: [], remaining: 0 });
+      return Promise.resolve({ ok: true, recovered: [], terminal: [], remaining: 0 });
     }
     const pending = databus.getPendingAdIntents();
-    if (!pending.length) return Promise.resolve({ ok: true, recovered: [], remaining: 0 });
+    if (!pending.length) return Promise.resolve({ ok: true, recovered: [], terminal: [], remaining: 0 });
     if (!this.hasSession()) {
       return Promise.resolve({
         ok: false,
         code: 'SESSION_NOT_READY',
         recovered: [],
+        terminal: [],
         remaining: pending.length,
       });
     }
@@ -904,6 +907,7 @@ export default class NetworkClient {
 
     this.reconcilePromise = (async () => {
       const recovered = [];
+      const terminal = [];
       let remaining = 0;
       for (let i = 0; i < pending.length; i += 1) {
         const item = pending[i];
@@ -926,29 +930,40 @@ export default class NetworkClient {
           continue;
         }
         if (res && res.ok) {
-          const terminal = res.status === 'cancelled' || res.status === 'expired' ||
+          const serverTerminal = res.status === 'cancelled' || res.status === 'expired' ||
             res.status === 'superseded' || res.status === 'failed';
           const localExpired = Number(item.expiresAt) > 0 &&
             Date.now() > Number(item.expiresAt) + 5 * 60 * 1000;
-          if (terminal || localExpired) {
+          if (serverTerminal || localExpired) {
+            terminal.push({
+              intentId: item.intentId,
+              placement: item.placement,
+              status: serverTerminal ? res.status : 'expired',
+            });
             databus.removePendingAdIntent(item.intentId);
           } else {
             remaining += 1;
           }
           continue;
         }
-        if (res && (res.statusCode === 404 || res.statusCode === 403 ||
-          res.code === 'AD_INTENT_INVALID' || res.code === 'AD_INTENT_FORBIDDEN')) {
+        if (res && (res.statusCode === 404 || res.code === 'AD_INTENT_INVALID')) {
+          terminal.push({ intentId: item.intentId, placement: item.placement, status: 'not_found' });
+          databus.removePendingAdIntent(item.intentId);
+          continue;
+        }
+        if (res && (res.statusCode === 403 || res.code === 'AD_INTENT_FORBIDDEN')) {
+          terminal.push({ intentId: item.intentId, placement: item.placement, status: 'forbidden' });
           databus.removePendingAdIntent(item.intentId);
           continue;
         }
         // Network/timeout/auth errors keep the record for the next foreground or reconnect.
         remaining += 1;
       }
-      return { ok: remaining === 0, recovered, remaining };
+      return { ok: remaining === 0, recovered, terminal, remaining };
     })().catch(() => ({
       ok: false,
       recovered: [],
+      terminal: [],
       remaining: databus.getPendingAdIntents().length,
     })).then((result) => {
       this.reconcilePromise = null;

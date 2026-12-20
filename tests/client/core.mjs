@@ -618,6 +618,8 @@ await test('pending ad intents are reconciled via status endpoint and removed on
   assert.equal(first.recovered[0].placement, 'daily_checkin_3x');
   assert.equal(first.recovered[0].grantedCoins, 300);
   assert.equal(first.remaining, 1, 'pending double intent is kept');
+  assert.deepEqual(first.terminal, [], 'pending intent is not reported as terminal');
+  assert.equal(first.ok, false);
   assert.equal(db.save.coins, 900);
   assert.equal(db.getPendingAdIntent('daily_checkin_3x'), null);
   assert.equal(db.getPendingAdIntent('win_double_coins').intentId, 'pi-double');
@@ -626,6 +628,10 @@ await test('pending ad intents are reconciled via status endpoint and removed on
   const second = await net.reconcilePendingAdIntents(db);
   assert.equal(second.recovered.length, 0);
   assert.equal(second.remaining, 0);
+  assert.deepEqual(second.terminal, [
+    { intentId: 'pi-double', placement: 'win_double_coins', status: 'cancelled' },
+  ]);
+  assert.equal(second.ok, true);
   assert.equal(db.getPendingAdIntents().length, 0, 'cancelled/expired intent is removed');
   assert.equal(queries, 3);
 
@@ -658,6 +664,100 @@ await test('pending ad intents are reconciled via status endpoint and removed on
   const failed = await net.claimCheckin(db, { withAd: true, adIntentId: 'pi-offline' });
   assert.equal(failed.ok, false);
   assert.equal(db.getPendingAdIntent('daily_checkin_3x').intentId, 'pi-offline');
+});
+
+// ---------------- 3.13 pending ad intent reconciliation terminal contract ----------------
+await test('pending ad intent reconciliation returns frozen terminal contract', async () => {
+  __wxMock.reset();
+  const dbMod = await imp('core/databus.js');
+  const netMod = await imp('core/network.js');
+  const db = new dbMod.default();
+  const net = new netMod.default();
+  net.sessionToken = 'tok-terminal';
+  net.authState = 'authenticated';
+  net.online = true;
+  db.save.pendingAdIntents = [];
+
+  const empty = await net.reconcilePendingAdIntents(db);
+  assert.deepEqual(empty, { ok: true, recovered: [], terminal: [], remaining: 0 });
+
+  const add = (intentId, expiresAt) => db.addPendingAdIntent({
+    type: 'checkin',
+    placement: 'daily_checkin_3x',
+    intentId,
+    requestId: `rid-${intentId}`,
+    createdAt: Date.now(),
+    expiresAt: expiresAt || (Date.now() + 600000),
+  });
+  ['pi-cancelled', 'pi-expired', 'pi-superseded', 'pi-failed'].forEach((id) => assert.equal(add(id), true));
+  assert.equal(add('pi-local-expired', Date.now() - 6 * 60 * 1000), true);
+  assert.equal(add('pi-404'), true);
+  assert.equal(add('pi-403'), true);
+  assert.equal(add('pi-pending'), true);
+  assert.equal(add('pi-error'), true);
+
+  globalThis.wx.request = (opts) => {
+    const url = opts.url;
+    setTimeout(() => {
+      const match = /[?&]intentId=([^&]+)/.exec(url);
+      const intentId = match ? decodeURIComponent(match[1]) : '';
+      const ok = (data) => opts.success({ statusCode: 200, data });
+      if (!url.includes('/api/ad/intent/status')) {
+        opts.success({ statusCode: 404, data: { ok: false } });
+      } else if (intentId === 'pi-cancelled') {
+        ok({ ok: true, completed: false, status: 'cancelled' });
+      } else if (intentId === 'pi-expired') {
+        ok({ ok: true, completed: false, status: 'expired' });
+      } else if (intentId === 'pi-superseded') {
+        ok({ ok: true, completed: false, status: 'superseded' });
+      } else if (intentId === 'pi-failed') {
+        ok({ ok: true, completed: false, status: 'failed' });
+      } else if (intentId === 'pi-local-expired' || intentId === 'pi-pending') {
+        ok({ ok: true, completed: false, status: 'pending' });
+      } else if (intentId === 'pi-404') {
+        opts.success({ statusCode: 404, data: { ok: false, code: 'AD_INTENT_INVALID' } });
+      } else if (intentId === 'pi-403') {
+        opts.success({ statusCode: 403, data: { ok: false, code: 'AD_INTENT_FORBIDDEN' } });
+      } else {
+        opts.success({ statusCode: 500, data: { ok: false } });
+      }
+    }, 0);
+  };
+
+  const result = await net.reconcilePendingAdIntents(db);
+  assert.equal(result.ok, false, 'pending/transient failures keep records');
+  assert.deepEqual(result.recovered, []);
+  assert.equal(result.remaining, 2);
+  assert.equal(result.terminal.length, 7);
+  const byId = {};
+  for (const entry of result.terminal) byId[entry.intentId] = entry;
+  assert.deepEqual(Object.keys(byId).sort(), [
+    'pi-403', 'pi-404', 'pi-cancelled', 'pi-expired', 'pi-failed', 'pi-local-expired', 'pi-superseded',
+  ]);
+  assert.equal(byId['pi-cancelled'].status, 'cancelled');
+  assert.equal(byId['pi-expired'].status, 'expired');
+  assert.equal(byId['pi-superseded'].status, 'superseded');
+  assert.equal(byId['pi-failed'].status, 'failed');
+  assert.equal(byId['pi-local-expired'].status, 'expired');
+  assert.equal(byId['pi-404'].status, 'not_found');
+  assert.equal(byId['pi-403'].status, 'forbidden');
+  for (const entry of result.terminal) {
+    assert.deepEqual(Object.keys(entry).sort(), ['intentId', 'placement', 'status']);
+    assert.equal(entry.placement, 'daily_checkin_3x');
+  }
+  assert.deepEqual(db.getPendingAdIntents().map((item) => item.intentId).sort(), ['pi-error', 'pi-pending']);
+
+  net.sessionToken = '';
+  net.authState = 'offline';
+  const offline = await net.reconcilePendingAdIntents(db);
+  assert.equal(offline.ok, false);
+  assert.deepEqual(offline.recovered, []);
+  assert.deepEqual(offline.terminal, []);
+  assert.equal(offline.remaining, 2);
+
+  db.save.pendingAdIntents = [];
+  const cleared = await net.reconcilePendingAdIntents(db);
+  assert.deepEqual(cleared, { ok: true, recovered: [], terminal: [], remaining: 0 });
 });
 
 // ---------------- 4. AdManager ----------------
@@ -1030,6 +1130,318 @@ await test('AdManager interstitial pauses/resumes BGM on close, show failure and
   assert.equal(audio.resumeCalls, 3, 'close-guard timeout must resume BGM');
   assert.equal(adm.isAnyAdShowing(), false);
   interstitial.show = realShow;
+});
+
+await test('AdManager SSV CLOSE_TIMEOUT keeps pending intent, reconciles and notifies Main handler', async () => {
+  __wxMock.reset();
+  const adMod = await imp('core/adManager.js');
+  const dbMod = await imp('core/databus.js');
+  const databus = new dbMod.default();
+  databus.save.pendingAdIntents = [];
+  const outcomes = [];
+  const cancelCalls = [];
+  const reconcileCalls = [];
+  let reconcileResult = {
+    ok: true,
+    recovered: [],
+    terminal: [{ intentId: 'intent-timeout', placement: 'daily_checkin_3x', status: 'cancelled' }],
+    remaining: 0,
+  };
+  const fakeNetwork = {
+    remotePolicy: {
+      dailyRewardedLimit: 20,
+      dailyInterstitialLimit: 6,
+      interstitialRewardedSuppressSec: 0,
+      interstitialCooldownSec: 0,
+      minLevelForInterstitial: 2,
+      newUserProtectHours: 0,
+      rewardedAdCooldownSec: 0,
+    },
+    isOnlineSession: () => true,
+    createAdIntent: (db, placement) => Promise.resolve({ ok: true, intentId: 'intent-timeout', placement }),
+    cancelAdIntent: (intentId, reason) => {
+      cancelCalls.push({ intentId, reason });
+      return Promise.resolve({ ok: true });
+    },
+    reconcilePendingAdIntents: (db) => {
+      reconcileCalls.push(db);
+      return Promise.resolve(reconcileResult);
+    },
+    reportAdEvent: (openId, placement, outcome) => outcomes.push({ placement, outcome }),
+  };
+  const audio = {
+    pauseCalls: 0,
+    resumeCalls: 0,
+    pauseBgm() { this.pauseCalls += 1; },
+    resumeBgm() { this.resumeCalls += 1; },
+  };
+  const adm = new adMod.default(databus, fakeNetwork, audio, {
+    adUnitIds: { REWARDED_VIDEO: 'adunit-1234567890abcdef', INTERSTITIAL: 'adunit-abcdef1234567890' },
+    configStatus: { configValid: true, serverValid: true, adsEnabled: true },
+    rewardedCloseGuardMs: 40,
+  });
+  assert.equal(adm.reconcileNotifier, null, 'notifier defaults to null');
+  const notifications = [];
+  adm.setReconcileNotifier((result) => notifications.push(result));
+  await sleep(10);
+  const rewarded = __wxMock.rewardedAds[__wxMock.rewardedAds.length - 1];
+  assert.ok(rewarded);
+
+  const showOnce = () => {
+    let reason = null;
+    let reward = false;
+    adm.showRewarded('daily_checkin_3x', () => { reward = true; }, (r) => { reason = r; });
+    return { reason: () => reason, reward: () => reward };
+  };
+
+  // 1) terminal (no recovered) reconcile result still reaches notifier without throwing.
+  let run = showOnce();
+  await sleep(10);
+  assert.equal(databus.getPendingAdIntent('daily_checkin_3x').intentId, 'intent-timeout');
+  assert.equal(adm.isShowingAd, true);
+  await sleep(110);
+  assert.equal(run.reason(), 'CLOSE_TIMEOUT');
+  assert.equal(run.reward(), false);
+  assert.equal(cancelCalls.length, 0, 'CLOSE_TIMEOUT must not cancel the server intent');
+  assert.equal(
+    databus.getPendingAdIntent('daily_checkin_3x').intentId,
+    'intent-timeout',
+    'CLOSE_TIMEOUT must keep the local pending intent for reconciliation'
+  );
+  assert.equal(reconcileCalls.length, 1);
+  assert.equal(reconcileCalls[0], databus);
+  assert.equal(adm.isShowingAd, false);
+  assert.equal(adm.intentPending, false);
+  assert.equal(adm.rewardedReady, false);
+  assert.equal(adm.rewardedState, 'idle');
+  assert.equal(adm.rewardedCloseGuard, null);
+  assert.equal(audio.resumeCalls, 1);
+  assert.ok(outcomes.some((e) => e.placement === 'daily_checkin_3x' && e.outcome === 'skipped'));
+  await sleep(10);
+  assert.equal(notifications.length, 1);
+  assert.deepEqual(notifications[0].terminal, reconcileResult.terminal);
+
+  // 2) recovered (completed) reconcile result is forwarded to the notifier as well.
+  reconcileResult = {
+    ok: true,
+    recovered: [{
+      intentId: 'intent-timeout',
+      placement: 'daily_checkin_3x',
+      winToken: '',
+      grantedCoins: 300,
+      totalCoins: 900,
+    }],
+    terminal: [],
+    remaining: 0,
+  };
+  await sleep(400);
+  assert.equal(adm.isRewardedAvailable(), true);
+  run = showOnce();
+  await sleep(10);
+  await sleep(110);
+  assert.equal(run.reason(), 'CLOSE_TIMEOUT');
+  assert.equal(run.reward(), false);
+  assert.equal(cancelCalls.length, 0);
+  assert.equal(reconcileCalls.length, 2);
+  await sleep(10);
+  assert.equal(notifications.length, 2);
+  assert.equal(notifications[1].recovered.length, 1);
+  assert.equal(notifications[1].recovered[0].grantedCoins, 300);
+  // 清理本测试遗留的 reload timer，避免进程被 350ms 定时器拖住。
+  if (adm.rewardedReloadTimer) {
+    clearTimeout(adm.rewardedReloadTimer);
+    adm.rewardedReloadTimer = null;
+  }
+  adm.clearRewardedCloseGuard();
+  adm.clearRetryTimer('rewarded');
+});
+
+await test('AdManager load timeouts fail cleanly, schedule retry and release click guard', async () => {
+  __wxMock.reset();
+  const adMod = await imp('core/adManager.js');
+  const dbMod = await imp('core/databus.js');
+  const databus = new dbMod.default();
+  databus.save.pendingAdIntents = [];
+  const outcomes = [];
+  const fakeNetwork = {
+    remotePolicy: {
+      dailyRewardedLimit: 20,
+      dailyInterstitialLimit: 6,
+      interstitialRewardedSuppressSec: 0,
+      interstitialCooldownSec: 0,
+      minLevelForInterstitial: 2,
+      newUserProtectHours: 0,
+      rewardedAdCooldownSec: 0,
+    },
+    isOnlineSession: () => true,
+    createAdIntent: (db, placement) => Promise.resolve({ ok: true, intentId: 'intent-load-timeout', placement }),
+    cancelAdIntent: () => Promise.resolve({ ok: true }),
+    reconcilePendingAdIntents: () => Promise.resolve({ ok: true, recovered: [], terminal: [], remaining: 0 }),
+    reportAdEvent: (openId, placement, outcome) => outcomes.push({ placement, outcome }),
+  };
+  const audio = {
+    pauseCalls: 0,
+    resumeCalls: 0,
+    pauseBgm() { this.pauseCalls += 1; },
+    resumeBgm() { this.resumeCalls += 1; },
+  };
+  const notified = [];
+  const adm = new adMod.default(databus, fakeNetwork, audio, {
+    adUnitIds: { REWARDED_VIDEO: 'adunit-1234567890abcdef', INTERSTITIAL: 'adunit-abcdef1234567890' },
+    configStatus: { configValid: true, serverValid: true, adsEnabled: true },
+    rewardedLoadTimeoutMs: 40,
+    interstitialLoadTimeoutMs: 40,
+    rewardedCloseGuardMs: 200,
+    interstitialCloseGuardMs: 80,
+    reconcileNotifier: (result) => notified.push(result),
+  });
+  assert.equal(typeof adm.reconcileNotifier, 'function', 'constructor accepts optional reconcileNotifier');
+  await sleep(15);
+  const rewarded = __wxMock.rewardedAds[__wxMock.rewardedAds.length - 1];
+  const interstitial = __wxMock.interstitialAds[__wxMock.interstitialAds.length - 1];
+  assert.equal(adm.rewardedState, 'ready');
+  assert.equal(adm.interstitialState, 'ready');
+
+  // 1) rewarded click path: hung ad.load() must time out, clear intentPending and cancel.
+  const realRewardedLoad = rewarded.load;
+  rewarded.load = () => new Promise(() => {});
+  adm.rewardedReady = false;
+  adm.rewardedState = 'failed';
+  adm.rewardedLoadPromise = null;
+  adm.clearRetryTimer('rewarded');
+  let rewardCancel = null;
+  let rewardCalled = false;
+  adm.showRewarded('battle_revive', () => { rewardCalled = true; }, (r) => { rewardCancel = r; });
+  assert.equal(adm.intentPending, true);
+  assert.equal(adm.rewardedState, 'loading');
+  await sleep(20);
+  assert.equal(rewardCancel, null, 'load timeout has not elapsed yet');
+  await sleep(80);
+  assert.equal(rewardCancel, 'LOAD_FAIL');
+  assert.equal(rewardCalled, false);
+  assert.equal(adm.intentPending, false, 'click guard must be released after load timeout');
+  assert.equal(adm.rewardedState, 'failed');
+  assert.equal(adm.rewardedLoadPromise, null);
+  assert.ok(adm.rewardedRetryTimer, 'rewarded retry must be scheduled after load timeout');
+  adm.clearRetryTimer('rewarded');
+
+  // 2) early settle clears the timeout timer: a quick load stays ready past the timeout window.
+  rewarded.load = realRewardedLoad;
+  adm.rewardedState = 'failed';
+  adm.rewardedReady = false;
+  adm.rewardedLoadPromise = null;
+  assert.equal(await adm.loadRewarded(), true);
+  await sleep(80);
+  assert.equal(adm.rewardedState, 'ready', 'early load settle must clear the timeout timer');
+
+  // 3) startRewardedShow retry path (show reject -> ad.load()) also times out instead of locking.
+  adm.clearRewardedCloseGuard();
+  adm.clearRetryTimer('rewarded');
+  rewarded.load = () => new Promise(() => {});
+  const realShow = rewarded.show;
+  rewarded.show = () => Promise.reject(new Error('injected show failure'));
+  let retryShowCancel = null;
+  adm.showRewarded('battle_revive', () => {}, (r) => { retryShowCancel = r; });
+  await sleep(5);
+  assert.equal(adm.rewardedState, 'showing');
+  await sleep(100);
+  assert.equal(retryShowCancel, 'LOAD_FAIL');
+  assert.equal(adm.rewardedState, 'failed');
+  assert.equal(adm.isShowingAd, false);
+  assert.equal(adm.intentPending, false);
+  assert.equal(adm.rewardedCloseGuard, null);
+  assert.equal(adm.rewardedLoadPromise, null);
+  adm.clearRetryTimer('rewarded');
+  rewarded.show = realShow;
+  rewarded.load = realRewardedLoad;
+
+  // 4) interstitial load timeout: promise resolves false, state failed, retry scheduled.
+  const realInterstitialLoad = interstitial.load;
+  interstitial.load = () => new Promise(() => {});
+  adm.interstitialReady = false;
+  adm.interstitialState = 'failed';
+  adm.interstitialLoadPromise = null;
+  adm.clearRetryTimer('interstitial');
+  const interstitialLoad = adm.loadInterstitial();
+  assert.equal(adm.interstitialState, 'loading');
+  await sleep(20);
+  assert.equal(adm.interstitialState, 'loading');
+  const timedOut = await Promise.race([interstitialLoad, sleep(200).then(() => 'still-pending')]);
+  assert.equal(timedOut, false);
+  assert.equal(adm.interstitialState, 'failed');
+  assert.equal(adm.interstitialLoadPromise, null);
+  assert.equal(adm.interstitialReady, false);
+  assert.ok(adm.interstitialRetryTimer, 'interstitial retry must be scheduled after load timeout');
+  assert.ok(outcomes.some((e) => e.placement === 'post_level_interstitial' && e.outcome === 'load_error'));
+  adm.clearRetryTimer('interstitial');
+  interstitial.load = realInterstitialLoad;
+  await sleep(20);
+  adm.clearInterstitialCloseGuard();
+  adm.clearRewardedCloseGuard();
+});
+
+await test('AdManager interstitial onError while showing keeps showing and BGM paused until close', async () => {
+  __wxMock.reset();
+  const adMod = await imp('core/adManager.js');
+  const dbMod = await imp('core/databus.js');
+  const databus = new dbMod.default();
+  const outcomes = [];
+  const audio = {
+    pauseCalls: 0,
+    resumeCalls: 0,
+    pauseBgm() { this.pauseCalls += 1; },
+    resumeBgm() { this.resumeCalls += 1; },
+  };
+  const fakeNetwork = {
+    remotePolicy: {
+      dailyRewardedLimit: 20,
+      dailyInterstitialLimit: 6,
+      interstitialRewardedSuppressSec: 0,
+      interstitialCooldownSec: 0,
+      minLevelForInterstitial: 2,
+      newUserProtectHours: 0,
+      rewardedAdCooldownSec: 0,
+    },
+    isOnlineSession: () => true,
+    reportAdEvent: (openId, placement, outcome) => outcomes.push({ placement, outcome }),
+  };
+  const adm = new adMod.default(databus, fakeNetwork, audio, {
+    adUnitIds: { REWARDED_VIDEO: 'adunit-1234567890abcdef', INTERSTITIAL: 'adunit-abcdef1234567890' },
+    configStatus: { configValid: true, serverValid: true, adsEnabled: true },
+    interstitialCloseGuardMs: 100,
+    rewardedCloseGuardMs: 100,
+  });
+  await sleep(15);
+  const interstitial = __wxMock.interstitialAds[__wxMock.interstitialAds.length - 1];
+  assert.ok(interstitial);
+  assert.equal(adm.interstitialState, 'ready');
+
+  adm.levelsCompletedSinceAd = 1;
+  adm.maybeShowInterstitial(2);
+  assert.equal(adm.interstitialState, 'showing');
+  assert.equal(audio.pauseCalls, 1);
+  assert.equal(audio.resumeCalls, 0);
+  assert.ok(adm.interstitialCloseGuard, 'close guard armed before show settles');
+
+  interstitial.emitError(new Error('injected interstitial error while showing'));
+  assert.equal(adm.interstitialState, 'showing', 'error while showing must not leave showing');
+  assert.equal(audio.resumeCalls, 0, 'error while showing must not resume BGM');
+  assert.equal(adm.interstitialReady, false);
+  assert.equal(adm.interstitialRetryTimer, null, 'error while showing must not schedule a retry');
+  assert.equal(adm.interstitialRetryCount, 0);
+  assert.ok(adm.interstitialCloseGuard, 'close guard must remain armed');
+  assert.equal(outcomes.filter((e) => e.outcome === 'error_while_showing').length, 1);
+  assert.ok(!outcomes.some((e) => e.outcome === 'load_error'));
+
+  interstitial.emitClose({});
+  assert.equal(audio.resumeCalls, 1, 'onClose is what resumes BGM after an error while showing');
+  assert.notEqual(adm.interstitialState, 'showing');
+  assert.equal(adm.interstitialCloseGuard, null);
+  await sleep(20);
+  adm.clearInterstitialCloseGuard();
+  adm.clearRetryTimer('interstitial');
+  adm.clearRewardedCloseGuard();
+  adm.clearRetryTimer('rewarded');
 });
 
 const failed = results.filter((r) => r[0] === 'FAIL');

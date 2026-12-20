@@ -55,7 +55,9 @@ const AD_REWARD_DAILY_LIMITS = {
   win_double_coins: 30,
 };
 const AD_INTENT_CREATE_RATE_LIMITS = {
-  // Transient abuse guard for creating intents (includes failed/cancelled attempts).
+  // Transient abuse guard for creating intents. Only successful creates are
+  // counted (from the per-user create log), so expiry/cancel/supersede/eviction
+  // never reset the hourly limit.
   daily_checkin_3x: { perMinute: 5, perHour: 20 },
   win_double_coins: { perMinute: 20, perHour: 80 },
 };
@@ -71,6 +73,27 @@ const AD_INTENT_RATE_WINDOW_MS = {
   minute: 60 * 1000,
   hour: 60 * 60 * 1000,
 };
+// Per-placement cap for the internal intent-create timestamp log (1h window).
+const AD_INTENT_CREATE_LOG_LIMIT = 200;
+// Fields the SSV callback may mutate; snapshotted locally for rollback.
+const SSV_USER_SNAPSHOT_FIELDS = [
+  'coins',
+  'checkinStreak',
+  'lastCheckinDate',
+  'lastAdCheckinDate',
+  'ledger',
+  'adRewardDate',
+  'adRewardCounts',
+  'updatedAt',
+];
+const SSV_INTENT_SNAPSHOT_FIELDS = [
+  'rewardDay',
+  'status',
+  'completedAt',
+  'transactionId',
+  'grantedCoins',
+  'totalCoins',
+];
 
 const SKIN_COSTS = {
   classic: 0,
@@ -338,6 +361,22 @@ function normalizeUserRecord(user, curWeek) {
   if (!user.adRewardCounts || typeof user.adRewardCounts !== 'object' || Array.isArray(user.adRewardCounts)) {
     user.adRewardCounts = {};
   }
+  // Internal sliding-window log of successful intent creations. Kept per user
+  // (never exposed by sanitizeProfile) so pruning/cancelling intents cannot
+  // reset the hourly create limit.
+  const rawCreateLog = user.adIntentCreateLog;
+  const createLogSource = rawCreateLog && typeof rawCreateLog === 'object' && !Array.isArray(rawCreateLog)
+    ? rawCreateLog
+    : null;
+  const createLogCutoff = Date.now() - AD_INTENT_RATE_WINDOW_MS.hour;
+  const createLog = {};
+  for (const placement of SSV_PLACEMENTS) {
+    const stamps = createLogSource && Array.isArray(createLogSource[placement]) ? createLogSource[placement] : [];
+    createLog[placement] = stamps
+      .filter((ts) => typeof ts === 'number' && Number.isFinite(ts) && ts >= createLogCutoff)
+      .slice(-AD_INTENT_CREATE_LOG_LIMIT);
+  }
+  user.adIntentCreateLog = createLog;
   if (typeof user.firstSeenDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(user.firstSeenDate)) {
     user.firstSeenDate = getTodayStr();
   }
@@ -837,9 +876,11 @@ function createAppServer(options) {
         delete db.adIntents[k];
         continue;
       }
+      // Expired pending intents stay queryable (status: 'expired') until the
+      // retention window passes, so clients can observe expiry instead of 404.
       if (intent.status === 'pending' && now > intent.expiresAt) {
-        delete db.adIntents[k];
-        continue;
+        intent.status = 'expired';
+        intent.expiredAt = now;
       }
       if (now > intent.expiresAt + AD_INTENT_RETENTION_MS) {
         delete db.adIntents[k];
@@ -956,19 +997,33 @@ function createAppServer(options) {
     return user.adRewardCounts[placement];
   }
 
+  function recordAdIntentCreate(user, placement, now) {
+    if (!user || typeof placement !== 'string') return;
+    if (!user.adIntentCreateLog || typeof user.adIntentCreateLog !== 'object' || Array.isArray(user.adIntentCreateLog)) {
+      user.adIntentCreateLog = {};
+    }
+    if (!Array.isArray(user.adIntentCreateLog[placement])) user.adIntentCreateLog[placement] = [];
+    const stamps = user.adIntentCreateLog[placement];
+    stamps.push(now);
+    if (stamps.length > AD_INTENT_CREATE_LOG_LIMIT) {
+      user.adIntentCreateLog[placement] = stamps.slice(-AD_INTENT_CREATE_LOG_LIMIT);
+    }
+  }
+
   function getAdIntentCreateRate(user, placement, now) {
     const limits = AD_INTENT_CREATE_RATE_LIMITS[placement] || { perMinute: 1, perHour: 1 };
     let perMinute = 0;
     let perHour = 0;
-    if (db.adIntents && typeof db.adIntents === 'object') {
-      const keys = Object.keys(db.adIntents);
-      for (let i = 0; i < keys.length; i++) {
-        const it = db.adIntents[keys[i]];
-        if (!it || it.openId !== user.openId || it.placement !== placement) continue;
-        const age = now - (Number(it.createdAt) || 0);
-        if (age >= 0 && age <= AD_INTENT_RATE_WINDOW_MS.minute) perMinute += 1;
-        if (age >= 0 && age <= AD_INTENT_RATE_WINDOW_MS.hour) perHour += 1;
-      }
+    const log = user && user.adIntentCreateLog && typeof user.adIntentCreateLog === 'object'
+      ? user.adIntentCreateLog
+      : null;
+    const stamps = log && Array.isArray(log[placement]) ? log[placement] : [];
+    for (let i = 0; i < stamps.length; i++) {
+      const ts = stamps[i];
+      if (typeof ts !== 'number' || !Number.isFinite(ts)) continue;
+      const age = now - ts;
+      if (age >= 0 && age <= AD_INTENT_RATE_WINDOW_MS.minute) perMinute += 1;
+      if (age >= 0 && age <= AD_INTENT_RATE_WINDOW_MS.hour) perHour += 1;
     }
     if (perMinute >= limits.perMinute) {
       return { limited: true, layer: 'minute', retryAfterMs: AD_INTENT_RATE_WINDOW_MS.minute, perMinute, perHour, limits };
@@ -1004,16 +1059,12 @@ function createAppServer(options) {
   }
 
   function flushSaveSync() {
-    if (saveTimer) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
-    }
     const tmpFile = `${dataFile}.tmp`;
     try {
       const dir = path.dirname(dataFile);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       // Serialize first so a serialization failure never truncates the existing file.
-      const serialized = JSON.stringify(db, null, 2);
+      const serialized = JSON.stringify(db);
       const fd = fs.openSync(tmpFile, 'w');
       try {
         fs.writeFileSync(fd, serialized, 'utf8');
@@ -1024,6 +1075,12 @@ function createAppServer(options) {
       if (beforeCommit) beforeCommit({ dataFile, tmpFile });
       // Rename is the atomic commit point. Nothing that can throw runs after it.
       fs.renameSync(tmpFile, dataFile);
+      // Only drop a queued save once the rename actually succeeded; a failed
+      // flush must leave the pending timer alive so the state is retried.
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
       return true;
     } catch (e) {
       try {
@@ -1270,10 +1327,87 @@ function createAppServer(options) {
       return;
     }
 
-    // Snapshot the complete in-memory state before the first reward mutation.
-    // On a disk/rename failure we restore it and let WeChat retry (HTTP 500);
-    // coins, intent state and transaction dedupe must commit together or not at all.
-    const rollback = JSON.parse(JSON.stringify(db));
+    // Snapshot only the state this callback can mutate (never the whole
+    // database) before the first reward mutation. On a disk/rename failure we
+    // restore it in place and let WeChat retry (HTTP 500); coins, intent state
+    // and transaction dedupe must commit together or not at all.
+    const rewardDay = getTodayStr(now);
+    const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+    const userSnapshot = {};
+    for (let i = 0; i < SSV_USER_SNAPSHOT_FIELDS.length; i++) {
+      const field = SSV_USER_SNAPSHOT_FIELDS[i];
+      if (!hasOwn(user, field)) {
+        userSnapshot[field] = { present: false, value: undefined };
+        continue;
+      }
+      const value = user[field];
+      userSnapshot[field] = {
+        present: true,
+        value: (field === 'ledger' || field === 'adRewardCounts')
+          ? (value === undefined ? undefined : JSON.parse(JSON.stringify(value)))
+          : value,
+      };
+    }
+    const intentSnapshot = {};
+    for (let i = 0; i < SSV_INTENT_SNAPSHOT_FIELDS.length; i++) {
+      const field = SSV_INTENT_SNAPSHOT_FIELDS[i];
+      intentSnapshot[field] = hasOwn(intent, field)
+        ? { present: true, value: intent[field] }
+        : { present: false, value: undefined };
+    }
+    // Whole shallow copy of the winToken record for the double-reward plan.
+    const wtSnapshot = plan.kind === 'double' ? Object.assign({}, plan.wt) : null;
+    // getMetricsDay() may create metrics / days / the day bucket; remember
+    // which containers existed before the mutation so rollback can delete them.
+    const metricsBefore = db.metrics;
+    const hadMetrics = hasOwn(db, 'metrics');
+    const metricsObjBefore = metricsBefore && typeof metricsBefore === 'object' ? metricsBefore : null;
+    const hadDays = Boolean(metricsObjBefore && hasOwn(metricsObjBefore, 'days'));
+    const daysRawBefore = hadDays ? metricsObjBefore.days : undefined;
+    const daysObjBefore = hadDays && daysRawBefore && typeof daysRawBefore === 'object' ? daysRawBefore : null;
+    const hadDay = Boolean(daysObjBefore && hasOwn(daysObjBefore, rewardDay));
+    const dayRawBefore = hadDay ? daysObjBefore[rewardDay] : undefined;
+    const dayBefore = hadDay && dayRawBefore !== undefined
+      ? JSON.parse(JSON.stringify(dayRawBefore))
+      : dayRawBefore;
+    const hadTransaction = hasOwn(db.adTransactions, transactionId);
+    const transactionBefore = hadTransaction ? db.adTransactions[transactionId] : undefined;
+    const restoreSnapshot = () => {
+      for (let i = 0; i < SSV_USER_SNAPSHOT_FIELDS.length; i++) {
+        const field = SSV_USER_SNAPSHOT_FIELDS[i];
+        const saved = userSnapshot[field];
+        if (saved.present) user[field] = saved.value;
+        else delete user[field];
+      }
+      for (let i = 0; i < SSV_INTENT_SNAPSHOT_FIELDS.length; i++) {
+        const field = SSV_INTENT_SNAPSHOT_FIELDS[i];
+        const saved = intentSnapshot[field];
+        if (saved.present) intent[field] = saved.value;
+        else delete intent[field];
+      }
+      if (wtSnapshot && plan.kind === 'double') {
+        const wt = plan.wt;
+        const wtKeys = Object.keys(wt);
+        for (let i = 0; i < wtKeys.length; i++) delete wt[wtKeys[i]];
+        Object.assign(wt, wtSnapshot);
+      }
+      if (!hadMetrics) {
+        delete db.metrics;
+      } else if (!metricsObjBefore) {
+        db.metrics = metricsBefore;
+      } else if (hadDays) {
+        if (daysObjBefore) {
+          if (hadDay) daysObjBefore[rewardDay] = dayBefore;
+          else delete daysObjBefore[rewardDay];
+        } else {
+          metricsObjBefore.days = daysRawBefore;
+        }
+      } else {
+        delete metricsObjBefore.days;
+      }
+      if (hadTransaction) db.adTransactions[transactionId] = transactionBefore;
+      else delete db.adTransactions[transactionId];
+    };
     let grantedCoins = 0;
     let totalCoins = 0;
     try {
@@ -1298,7 +1432,6 @@ function createAppServer(options) {
         addLedger(user, 'win_double_coins', grantedCoins, { levelId: plan.wt.levelId || 0 });
       }
 
-      const rewardDay = getTodayStr(now);
       bumpMetric(rewardDay, 'ssvRewards', placement, 1);
       bumpMetric(rewardDay, 'ssvCoins', placement, grantedCoins);
       recordAdReward(user, placement, rewardDay);
@@ -1320,7 +1453,10 @@ function createAppServer(options) {
       user.updatedAt = now;
       flushSaveSync();
     } catch (persistErr) {
-      db = rollback;
+      restoreSnapshot();
+      // Best effort: the rollback itself may have reverted uncommitted changes
+      // (or a timer may still be pending); make sure they are flushed again.
+      scheduleSave();
       console.error('[CarrotTD] SSV persistence failed, rolled back:', persistErr && persistErr.message ? persistErr.message : persistErr);
       // Temporary storage failure: 5xx makes WeChat retry with the same transaction_id.
       sendJson(res, 500, {
@@ -1697,6 +1833,7 @@ function createAppServer(options) {
         transactionId: '',
         grantedCoins: 0,
       };
+      recordAdIntentCreate(user, placement, now);
       const reply = {
         ok: true,
         intentId,

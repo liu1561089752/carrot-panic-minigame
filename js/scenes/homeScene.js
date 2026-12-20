@@ -114,9 +114,10 @@ export default class HomeScene {
     return Boolean(ad && typeof ad.isRewardedLoading === 'function' && ad.isRewardedLoading());
   }
 
-  rewardedActionLabel(baseLabel) {
+  rewardedActionLabel(baseLabel, compact) {
     const ad = this.adManager;
     if (ad && typeof ad.isRewardedAvailable === 'function' && !ad.isRewardedAvailable()) {
+      if (compact) return this.isRewardedLoadingForUi() ? '广告加载中' : '点击看广告';
       return this.isRewardedLoadingForUi() ? '广告加载中...' : '点击加载广告';
     }
     return baseLabel;
@@ -863,12 +864,13 @@ export default class HomeScene {
         const btnX = mx + mw - 94;
         const trialBtn = { x: btnX, y: ry + 7, w: 72, h: 28, skin: sk };
         const buyBtn = { x: btnX, y: ry + 39, w: 72, h: 28, skin: sk };
-        this.hitboxes.trialSkins.push(trialBtn);
+        // 已处于试用中：仍绘制“试用中”外观，但不作为点击热区，避免重复触发广告。
+        if (!isTrial) this.hitboxes.trialSkins.push(trialBtn);
         this.hitboxes.skins.push(buyBtn);
         drawJellyButton(ctx, trialBtn.x, trialBtn.y, trialBtn.w, trialBtn.h, {
           fill: isTrial ? PALETTE.MINT_LIGHT : PALETTE.YELLOW,
           icon: isTrial ? null : drawTvAdIcon,
-          label: isTrial ? '试用中' : '看视频试用',
+          label: isTrial ? '试用中' : this.rewardedActionLabel('看视频试用', true),
           textColor: PALETTE.INK,
           textStrokeWidth: 0,
           fontSize: 10,
@@ -1106,6 +1108,7 @@ export default class HomeScene {
         for (let i = 0; i < this.hitboxes.trialSkins.length; i++) {
           const item = this.hitboxes.trialSkins[i];
           if (pointInRect(x, y, item)) {
+            if (this.databus.trialSkinId === item.skin.id) return;
             this.adManager.showRewarded(`skin_trial_${item.skin.id}`, () => {
               this.databus.trialSkinId = item.skin.id;
               this.audio.play('victory', 80);
@@ -1244,9 +1247,19 @@ export default class HomeScene {
           this.showToastSafe('广告奖励同步中，稍后自动到账');
           if (this.network && typeof this.network.reconcilePendingAdIntents === 'function') {
             Promise.resolve(this.network.reconcilePendingAdIntents(this.databus)).then((result) => {
-              if (result && Array.isArray(result.recovered) && result.recovered.length) {
+              if (!result) return;
+              if (Array.isArray(result.recovered) && result.recovered.length) {
                 this.showToastSafe('广告奖励已到账');
                 this.onAdRewardsReconciled(result);
+                return;
+              }
+              const terminal = Array.isArray(result.terminal) ? result.terminal : [];
+              for (let i = 0; i < terminal.length; i++) {
+                const item = terminal[i];
+                if (item && item.placement === 'daily_checkin_3x') {
+                  this.showToastSafe('该广告奖励已失效，请重新尝试');
+                  break;
+                }
               }
             }).catch(() => {});
           }

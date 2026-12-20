@@ -17,6 +17,9 @@ export default class Main {
     this.audio = new AudioManager();
     this.audio.setMuted(this.databus.save.muted, true);
     this.adManager = new AdManager(this.databus, this.network, this.audio);
+    if (this.adManager && typeof this.adManager.setReconcileNotifier === 'function') {
+      this.adManager.setReconcileNotifier((result) => this.handleAdReconcileResult(result));
+    }
 
     this.scene = null;
     this.lastTime = Date.now();
@@ -50,22 +53,27 @@ export default class Main {
     this.reconcileAdRewards();
   }
 
+  /** 统一处理广告 intent 对账结果：仅 recovered 时提示并通知场景刷新到账态。 */
+  handleAdReconcileResult(result) {
+    if (!result || !Array.isArray(result.recovered) || !result.recovered.length) return;
+    if (typeof wx !== 'undefined' && wx.showToast) {
+      try {
+        wx.showToast({ title: '广告奖励已到账', icon: 'none', duration: 1600 });
+      } catch (e) {
+        // ignore UI toast failures
+      }
+    }
+    if (this.scene && typeof this.scene.onAdRewardsReconciled === 'function') {
+      this.scene.onAdRewardsReconciled(result);
+    }
+  }
+
   /** 冷启动、回前台、网络恢复后对账未确认的 SSV 广告奖励。 */
   reconcileAdRewards() {
     if (!this.network || typeof this.network.reconcilePendingAdIntents !== 'function') return;
     if (typeof this.databus.getPendingAdIntents === 'function' && !this.databus.getPendingAdIntents().length) return;
     this.network.reconcilePendingAdIntents(this.databus).then((result) => {
-      if (!result || !Array.isArray(result.recovered) || !result.recovered.length) return;
-      if (typeof wx !== 'undefined' && wx.showToast) {
-        try {
-          wx.showToast({ title: '广告奖励已到账', icon: 'none', duration: 1600 });
-        } catch (e) {
-          // ignore UI toast failures
-        }
-      }
-      if (this.scene && typeof this.scene.onAdRewardsReconciled === 'function') {
-        this.scene.onAdRewardsReconciled(result);
-      }
+      this.handleAdReconcileResult(result);
     }).catch(() => {});
   }
 
@@ -200,7 +208,8 @@ export default class Main {
       wx.onNetworkStatusChange((res) => {
         if (res && res.isConnected) this.tryResumeSession();
       });
-    }    if (wx.onAudioInterruptionBegin) {
+    }
+    if (wx.onAudioInterruptionBegin) {
       wx.onAudioInterruptionBegin(() => {
         if (this.audio) this.audio.pauseBgm();
       });
