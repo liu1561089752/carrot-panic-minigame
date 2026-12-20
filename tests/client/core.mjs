@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import './setup.mjs';
@@ -32,6 +33,10 @@ await test('ads.js develop config + validation', async () => {
   assert.equal(st.adsEnabled, false);
   assert.equal(ads.SERVER_BASE_URL, 'http://127.0.0.1:3000');
   assert.equal(ads.AD_UNIT_IDS.REWARDED_VIDEO, 'adunit-placeholder-rewarded');
+  assert.equal(ads.DEFAULT_AD_POLICY.interstitialCooldownSec, 90);
+  assert.equal(ads.DEFAULT_AD_POLICY.minLevelForInterstitial, 3);
+  assert.equal(ads.DEFAULT_AD_POLICY.dailyInterstitialLimit, 6);
+  assert.equal(ads.DEFAULT_AD_POLICY.newUserProtectHours, 0);
 
   const rel = ads.evaluateAdConfig('release');
   assert.equal(rel.configValid, false);
@@ -72,6 +77,30 @@ await test('ads.js develop config + validation', async () => {
   assert.equal(unknown.configValid, false);
   assert.equal(unknown.loginEnabled, false);
   assert.equal(unknown.adsEnabled, false);
+});
+
+// ---------------- 1.1 packaging isolation / ad label compliance ----------------
+await test('packaging excludes dev files, disables source maps, and rewarded buttons carry ad labels', async () => {
+  const project = JSON.parse(fs.readFileSync(path.resolve(ROOT, '../project.config.json'), 'utf8'));
+  assert.equal(project.setting.uploadWithSourceMap, false);
+  const ignore = project.packOptions.ignore;
+  const has = (type, value) => ignore.some((x) => x.type === type && x.value === value);
+  assert.ok(has('folder', 'server'));
+  assert.ok(has('folder', 'docs'));
+  assert.ok(has('folder', 'tests'));
+  assert.ok(has('file', '.eslintrc.js'));
+  assert.ok(has('file', 'package.json'));
+  assert.ok(has('file', 'README.md'));
+
+  const battle = fs.readFileSync(path.join(ROOT, 'scenes/battleScene.js'), 'utf8');
+  const home = fs.readFileSync(path.join(ROOT, 'scenes/homeScene.js'), 'utf8');
+  const stage = fs.readFileSync(path.join(ROOT, 'scenes/stageSelectScene.js'), 'utf8');
+  for (const label of [
+    '看视频空降3级塔', '看视频双倍领币', '看视频满血复活', '看视频换一批', '看视频全都要', '看视频免费释放一次',
+  ]) assert.ok(battle.includes(label), `missing compliant reward label: ${label}`);
+  assert.ok(home.includes('看视频3倍补给'));
+  assert.ok(home.includes('看视频试用'));
+  assert.ok(stage.includes('看视频随机秘宝'));
 });
 
 // ---------------- 2. databus ----------------
@@ -644,7 +673,8 @@ await test('AdManager SSV precheck, callbacks, caps, single instances', async ()
   // fake network injected (avoid clobbering singleton real network)
   const calls = [];
   const fakeNetwork = {
-    remotePolicy: { dailyRewardedLimit: 20, dailyInterstitialLimit: 3, interstitialRewardedSuppressSec: 0, interstitialCooldownSec: 0, minLevelForInterstitial: 2, newUserProtectHours: 0 },
+    remotePolicy: { dailyRewardedLimit: 20, dailyInterstitialLimit: 3, interstitialRewardedSuppressSec: 0, interstitialCooldownSec: 0, minLevelForInterstitial: 2, newUserProtectHours: 0, rewardedAdCooldownSec: 0 },
+    isOnlineSession: () => true,
     createAdIntent(netDb, placement) {
       calls.push({ type: 'intent', placement });
       return Promise.resolve({ ok: true, intentId: 'intent-xyz', placement });
@@ -652,7 +682,7 @@ await test('AdManager SSV precheck, callbacks, caps, single instances', async ()
     reportAdEvent(openId, placement, outcome) { calls.push({ type: 'telemetry', placement, outcome }); },
   };
   const audio = { pauseBgm() {}, resumeBgm() {} };
-  const adConfig = { configValid: true, adsEnabled: true };
+  const adConfig = { configValid: true, serverValid: true, adsEnabled: true };
   const adUnits = { REWARDED_VIDEO: 'adunit-1234567890abcdef', INTERSTITIAL: 'adunit-abcdef1234567890' };
   const adm = new AdManager(databus, fakeNetwork, audio, { adUnitIds: adUnits, configStatus: adConfig, rewardedCloseGuardMs: 55 });
 
@@ -793,8 +823,48 @@ await test('AdManager SSV precheck, callbacks, caps, single instances', async ()
   assert.equal(adm.isRewardedAvailable(), true);
   rewarded.show = realShow;
 
+  // 4.5c rewarded cooldown avoids rapid different-placement taps triggering platform risk control
+  fakeNetwork.remotePolicy.rewardedAdCooldownSec = 3;
+  adm.lastRewardedAt = Date.now();
+  let cooldownReason = null;
+  adm.showRewarded('battle_revive', () => {}, (r) => { cooldownReason = r; });
+  assert.equal(cooldownReason, 'COOLDOWN');
+  fakeNetwork.remotePolicy.rewardedAdCooldownSec = 0;
+  adm.lastRewardedAt = 0;
+
+  // 4.5d after three failed loads, kick resets retry budget; clicked entry reloads then shows
+  const realLoad = rewarded.load;
+  let failLoads = true;
+  rewarded.load = () => {
+    rewarded.loadCalls += 1;
+    if (failLoads) return Promise.reject(new Error('injected load failure'));
+    rewarded.loaded = true;
+    return Promise.resolve();
+  };
+  adm.rewardedReady = false;
+  adm.rewardedState = 'failed';
+  adm.rewardedRetryCount = 3;
+  adm.rewardedLoadPromise = null;
+  adm.clearRetryTimer('rewarded');
+  assert.equal(adm.kickRewardedLoad(), true);
+  await sleep(20);
+  assert.equal(adm.rewardedState, 'failed');
+  assert.ok(adm.rewardedRetryCount < 3, 'kick resets failed retry budget');
+  failLoads = false;
+  let retryReward = false;
+  let retryCancel = null;
+  adm.showRewarded('battle_revive', () => { retryReward = true; }, (r) => { retryCancel = r; });
+  await sleep(30);
+  assert.equal(retryCancel, null);
+  rewarded.emitClose({ isEnded: true });
+  assert.equal(retryReward, true, 'clicking after failed loads reloads and then shows the ad');
+  rewarded.load = realLoad;
+  await sleep(400);
+  assert.equal(adm.isRewardedAvailable(), true);
+
   // 4.6 daily rewarded limit
   fakeNetwork.remotePolicy = Object.assign({}, fakeNetwork.remotePolicy, { dailyRewardedLimit: 1 });
+  assert.equal(adm.canOfferRewarded(), false, 'daily limit must hide/disable UI entries');
   let limitReason = null;
   adm.showRewarded('battle_revive', () => {}, (r) => { limitReason = r; });
   assert.equal(limitReason, 'DAILY_LIMIT');
@@ -828,6 +898,116 @@ await test('AdManager SSV precheck, callbacks, caps, single instances', async ()
   assert.equal(interstitial.showCalls, intShowBefore + 3, 'daily interstitial cap reached');
   assert.equal(__wxMock.interstitialAds.length, 1, 'must not create duplicate interstitial instances');
   assert.equal(__wxMock.rewardedAds.length, 1, 'must not create duplicate rewarded instances');
+});
+
+await test('AdManager ad instances are decoupled from backend config; only SSV placements require server + session', async () => {
+  __wxMock.reset();
+  const adMod = await imp('core/adManager.js');
+  const dbMod = await imp('core/databus.js');
+  const databus = new dbMod.default();
+  const fakeNetwork = {
+    remotePolicy: { dailyRewardedLimit: 20, dailyInterstitialLimit: 3, newUserProtectHours: 0, rewardedAdCooldownSec: 0 },
+    isOnlineSession: () => false,
+    reportAdEvent() {},
+  };
+  const units = {
+    REWARDED_VIDEO: 'adunit-1234567890abcdef',
+    INTERSTITIAL: 'adunit-abcdef1234567890',
+  };
+  const adm = new adMod.default(databus, fakeNetwork, { pauseBgm() {}, resumeBgm() {} }, {
+    adUnitIds: units,
+    configStatus: { configValid: false, serverValid: false, adsEnabled: false },
+    rewardedCloseGuardMs: 55,
+  });
+  await sleep(10);
+  assert.equal(__wxMock.rewardedAds.length, 1, 'real rewarded ad unit initializes without backend config');
+  assert.equal(__wxMock.interstitialAds.length, 1, 'real interstitial unit initializes without backend config');
+  assert.equal(adm.isRewardedConfigured(), true);
+  assert.equal(adm.isRewardedAvailable(), true);
+  assert.equal(adm.canOfferRewarded(), true);
+
+  const ad = __wxMock.rewardedAds[0];
+  let nonSsvReward = false;
+  adm.showRewarded('battle_revive', () => { nonSsvReward = true; }, () => {});
+  await sleep(10);
+  assert.equal(ad.showCalls, 1, 'non-SSV rewarded ad must work even when server config is invalid');
+  ad.emitClose({ isEnded: true });
+  assert.equal(nonSsvReward, true);
+  await sleep(400);
+
+  let ssvReason = null;
+  adm.showRewarded('daily_checkin_3x', () => {}, (r) => { ssvReason = r; });
+  await sleep(10);
+  assert.equal(ssvReason, 'SERVER_REQUIRED', 'SSV placement must require backend + online session');
+  assert.equal(ad.showCalls, 1, 'SSV placement must not show before server/session preconditions pass');
+});
+
+await test('AdManager interstitial pauses/resumes BGM on close, show failure and close-guard timeout', async () => {
+  __wxMock.reset();
+  const adMod = await imp('core/adManager.js');
+  const dbMod = await imp('core/databus.js');
+  const databus = new dbMod.default();
+  const audio = {
+    pauseCalls: 0,
+    resumeCalls: 0,
+    pauseBgm() { this.pauseCalls += 1; },
+    resumeBgm() { this.resumeCalls += 1; },
+  };
+  const fakeNetwork = {
+    remotePolicy: {
+      dailyRewardedLimit: 20,
+      dailyInterstitialLimit: 6,
+      interstitialRewardedSuppressSec: 0,
+      interstitialCooldownSec: 0,
+      minLevelForInterstitial: 2,
+      newUserProtectHours: 0,
+      rewardedAdCooldownSec: 0,
+    },
+    isOnlineSession: () => true,
+    reportAdEvent() {},
+  };
+  const adm = new adMod.default(databus, fakeNetwork, audio, {
+    adUnitIds: { REWARDED_VIDEO: 'adunit-1234567890abcdef', INTERSTITIAL: 'adunit-abcdef1234567890' },
+    configStatus: { configValid: true, serverValid: true, adsEnabled: true },
+    interstitialCloseGuardMs: 55,
+  });
+  await sleep(10);
+  const interstitial = __wxMock.interstitialAds[__wxMock.interstitialAds.length - 1];
+  assert.ok(interstitial);
+
+  // 1) normal show -> close resumes BGM
+  adm.levelsCompletedSinceAd = 1;
+  adm.maybeShowInterstitial(2);
+  assert.equal(adm.interstitialState, 'showing');
+  assert.equal(audio.pauseCalls, 1);
+  await sleep(10);
+  interstitial.emitClose({});
+  assert.equal(audio.resumeCalls, 1);
+  assert.notEqual(adm.interstitialState, 'showing', 'close leaves showing state and reloads on the same instance');
+  await sleep(20);
+
+  // 2) show() rejection resumes BGM and leaves failed state
+  const realShow = interstitial.show;
+  interstitial.show = () => Promise.reject(new Error('injected interstitial show error'));
+  adm.levelsCompletedSinceAd = 1;
+  adm.maybeShowInterstitial(2);
+  assert.equal(audio.pauseCalls, 2);
+  await sleep(20);
+  assert.notEqual(adm.interstitialState, 'showing', 'show failure leaves showing state');
+  assert.equal(audio.resumeCalls, 2, 'show failure must resume BGM');
+  interstitial.show = realShow;
+  await sleep(20);
+
+  // 3) show() never settles: pre-armed close guard restores state and BGM
+  interstitial.show = () => new Promise(() => {});
+  adm.levelsCompletedSinceAd = 1;
+  adm.maybeShowInterstitial(2);
+  assert.equal(audio.pauseCalls, 3);
+  await sleep(80);
+  assert.notEqual(adm.interstitialState, 'showing');
+  assert.equal(audio.resumeCalls, 3, 'close-guard timeout must resume BGM');
+  assert.equal(adm.isAnyAdShowing(), false);
+  interstitial.show = realShow;
 });
 
 const failed = results.filter((r) => r[0] === 'FAIL');

@@ -25,17 +25,18 @@ export const AD_ENV_RELEASE = 'release';
 
 // 广告策略默认值；远端 /api/config 的 adPolicy 会在此基础上覆盖。
 export const DEFAULT_AD_POLICY = {
-  interstitialCooldownSec: 120,
-  minLevelForInterstitial: 2,
+  interstitialCooldownSec: 90,
+  minLevelForInterstitial: 3,
   rewardDoubleMultiplier: 2,
   dailyCheckinCoins: 100,
   dailyAdCheckinCoins: 300,
   // 每日广告次数上限与频控（客户端频控；服务端另有 intent 次数/每日限制）
   dailyRewardedLimit: 20,
-  dailyInterstitialLimit: 3,
+  dailyInterstitialLimit: 6,
   interstitialRewardedSuppressSec: 90,
   rewardedAdCooldownSec: 3,
-  newUserProtectHours: 24,
+  // 前 2 关（1、2 关）受 minLevelForInterstitial=3 保护，不再叠加 24h 新用户硬保护。
+  newUserProtectHours: 0,
 };
 
 const AD_UNIT_PATTERN = /^adunit-[A-Za-z0-9]{8,}$/;

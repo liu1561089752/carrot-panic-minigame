@@ -102,6 +102,26 @@ export default class HomeScene {
     return state === 'initializing' || state === 'retrying';
   }
 
+  canOfferRewardedAd() {
+    const ad = this.adManager;
+    if (!ad) return false;
+    if (typeof ad.canOfferRewarded === 'function') return ad.canOfferRewarded();
+    return Boolean(typeof ad.isRewardedAvailable === 'function' && ad.isRewardedAvailable());
+  }
+
+  isRewardedLoadingForUi() {
+    const ad = this.adManager;
+    return Boolean(ad && typeof ad.isRewardedLoading === 'function' && ad.isRewardedLoading());
+  }
+
+  rewardedActionLabel(baseLabel) {
+    const ad = this.adManager;
+    if (ad && typeof ad.isRewardedAvailable === 'function' && !ad.isRewardedAvailable()) {
+      return this.isRewardedLoadingForUi() ? '广告加载中...' : '点击加载广告';
+    }
+    return baseLabel;
+  }
+
   getWalletCoins() {
     const online = this.isOnlineMode();
     if (this.databus && typeof this.databus.getCoins === 'function') return this.databus.getCoins(online);
@@ -434,13 +454,14 @@ export default class HomeScene {
 
     // 3 倍签到广告依赖服务端 SSV intent：离线/未就绪时不显示广告入口（不展示假成功）
     const onlineMode = this.isOnlineMode();
-    const hasAd = onlineMode && Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const adReady = onlineMode && Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const hasAd = onlineMode && this.canOfferRewardedAd();
     const pendingAd = typeof this.databus.getPendingAdIntent === 'function'
       ? this.databus.getPendingAdIntent('daily_checkin_3x')
       : null;
     const hasAdRow = hasAd || Boolean(pendingAd);
     const mw = Math.min(344, SCREEN_WIDTH - 24);
-    const mh = this.dailyTab === 'achieve' ? 426 : (hasAd ? 368 : 318);
+    const mh = this.dailyTab === 'achieve' ? 426 : (hasAdRow ? 368 : 318);
     const mx = (SCREEN_WIDTH - mw) / 2;
     const my = (SCREEN_HEIGHT - mh) / 2;
 
@@ -497,7 +518,11 @@ export default class HomeScene {
         }
       } else {
         dailyHint = hasAd
-          ? (canClaim ? '今日补给就绪，看视频可直接领 3 倍萝卜币！' : '今日补给已领取，明天记得再来摸鱼~')
+          ? (canClaim
+            ? (adReady
+              ? '今日补给就绪，看视频可直接领 3 倍萝卜币！'
+              : (this.isRewardedLoadingForUi() ? '广告加载中，完成后可领取 3 倍补给' : '广告加载失败，点击按钮重试'))
+            : '今日补给已领取，明天记得再来摸鱼~')
           : (canClaim ? '每日签到可领取 100 萝卜币，记得每天来哦~' : '今日补给已领取，明天记得再来摸鱼~');
       }
       ctx.fillText(dailyHint, SCREEN_WIDTH / 2, my + 186);
@@ -533,9 +558,11 @@ export default class HomeScene {
           icon: drawTvAdIcon,
           label: pendingAd
             ? '广告奖励同步中，稍后自动到账'
-            : (canClaim ? `3倍超级补给 +${adCoins}` : '明日再来'),
+            : (canClaim
+              ? (adReady ? `看视频3倍补给 +${adCoins}` : (this.isRewardedLoadingForUi() ? '广告加载中' : '点击重试广告'))
+              : '明日再来'),
           textColor: pendingAd ? PALETTE.INK_SOFT : undefined,
-          fontSize: pendingAd ? 13 : 15,
+          fontSize: pendingAd ? 13 : (adReady ? 14 : 13),
           disabled: Boolean(pendingAd) || !canClaim,
           lip: 4,
         });
@@ -822,7 +849,7 @@ export default class HomeScene {
       ctx.fillText(sk.perkText, mx + 72, ry + 47);
 
       const isTrial = this.databus.trialSkinId === sk.id;
-      const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+      const hasAd = this.canOfferRewardedAd();
       if (owned || equipped) {
         const btn = { x: mx + mw - 102, y: ry + 19, w: 78, h: 36, skin: sk };
         this.hitboxes.skins.push(btn);
@@ -841,7 +868,7 @@ export default class HomeScene {
         drawJellyButton(ctx, trialBtn.x, trialBtn.y, trialBtn.w, trialBtn.h, {
           fill: isTrial ? PALETTE.MINT_LIGHT : PALETTE.YELLOW,
           icon: isTrial ? null : drawTvAdIcon,
-          label: isTrial ? '试用中' : '试用',
+          label: isTrial ? '试用中' : '看视频试用',
           textColor: PALETTE.INK,
           textStrokeWidth: 0,
           fontSize: 10,

@@ -53,6 +53,8 @@ function makeAdManager() {
   return {
     isShowingAd: false,
     isRewardedAvailable: () => true,
+    kickCalls: [],
+    kickRewardedLoad() { this.kickCalls.push('kick'); },
     showRewardedCalls: [],
     lastOnReward: null,
     nextRewardPayload: { adIntentId: 'intent-9', placement: 'win_double_coins' },
@@ -61,7 +63,8 @@ function makeAdManager() {
       this.showRewardedCalls.push(placement);
       if (onReward) onReward(this.nextRewardPayload);
     },
-    maybeShowInterstitial() {},
+    maybeShowInterstitial(levelId) { this.maybeShowInterstitialCalls.push(levelId); },
+    maybeShowInterstitialCalls: [],
     onForeground() {},
   };
 }
@@ -105,6 +108,7 @@ await test('BattleScene online win: waits for levelToken, server-confirmed rewar
   scene.carrot.hp = scene.carrot.maxHp;
   for (const o of scene.obstacles) o.alive = false;
   scene.triggerWin();
+  assert.ok(adManager.kickCalls.length >= 1, 'high-conversion win triggers rewarded reload kick');
   assert.equal(scene.completionState, 'pending');
   assert.equal(scene.rewardSummary.rewardCoins, 0, 'pending state must not display coins yet');
   assert.equal(db.save.coins, coinsBefore, 'no local coin credit before server confirmation');
@@ -372,6 +376,87 @@ await test('BattleScene endless: lost progress response is realigned from server
   assert.equal(scene.rewardSummary.confirmedWaves, 2);
   assert.equal(db.save.coins, 1000);
   assert.equal(db.getPendingSettlements().some((x) => x.type === 'endless'), false);
+});
+
+await test('BattleScene counts a failed level without revive when leaving, but not after revive ad use', async () => {
+  const makeNet = () => ({
+    online: true,
+    hasSession: () => true,
+    makeRequestId: (p) => `${p}_leave`,
+    startLevel: async () => ({ ok: false }),
+    completeLevel: async () => ({ ok: false }),
+    refreshProfile: async () => ({ ok: true }),
+  });
+  const ad1 = makeAdManager();
+  let exited = 0;
+  const scene1 = new BattleScene(3, db, makeNet(), ad1, audio, () => { exited += 1; }, () => {}, {});
+  scene1.triggerLose();
+  scene1.render(fakeCtx);
+  assert.ok(scene1.uiHitboxes.homeBtn);
+  const b1 = scene1.uiHitboxes.homeBtn;
+  scene1.handleTap(b1.x + b1.w / 2, b1.y + b1.h / 2);
+  assert.equal(exited, 1);
+  assert.deepEqual(ad1.maybeShowInterstitialCalls, [3], 'failed level without revive counts for interstitial on leave');
+
+  const ad2 = makeAdManager();
+  const scene2 = new BattleScene(3, db, makeNet(), ad2, audio, () => {}, () => {}, {});
+  scene2.adUsedThisRun = true;
+  scene2.triggerLose();
+  scene2.render(fakeCtx);
+  const b2 = scene2.uiHitboxes.homeBtn;
+  scene2.handleTap(b2.x + b2.w / 2, b2.y + b2.h / 2);
+  assert.deepEqual(ad2.maybeShowInterstitialCalls, [], 'level that used revive ad is not counted as no-revive failure');
+});
+
+await test('BattleScene pauses combat while interstitialState is showing', async () => {
+  const fakeNet = {
+    online: true,
+    hasSession: () => true,
+    makeRequestId: (p) => `${p}_pause`,
+    startLevel: async () => ({ ok: false }),
+    completeLevel: async () => ({ ok: false }),
+    refreshProfile: async () => ({ ok: true }),
+  };
+  const ad = makeAdManager();
+  ad.isShowingAd = false;
+  ad.interstitialState = 'showing';
+  const scene = new BattleScene(1, db, fakeNet, ad, audio, () => {}, () => {}, {});
+  const timeBefore = scene.time;
+  const cooldownBefore = scene.waveCooldown;
+  scene.waveState = 'intermission';
+  scene.enemies = [];
+  scene.update(1);
+  assert.equal(scene.time, timeBefore, 'battle time must not advance while interstitial is showing');
+  assert.equal(scene.waveCooldown, cooldownBefore, 'wave cooldown must not advance while interstitial is showing');
+
+  ad.interstitialState = 'idle';
+  scene.update(1);
+  assert.ok(scene.time > timeBefore, 'combat resumes after interstitial closes');
+});
+
+await test('BattleScene keeps revive button clickable when ad failed/loading, instead of hiding it', async () => {
+  const dbBefore = db.save.coins;
+  const fakeNet = {
+    online: true,
+    hasSession: () => true,
+    makeRequestId: (p) => `${p}_revive`,
+    startLevel: async () => ({ ok: false, offline: true }),
+    completeLevel: async () => ({ ok: false }),
+    refreshProfile: async () => ({ ok: true }),
+  };
+  const adManager = makeAdManager();
+  adManager.isRewardedAvailable = () => false;
+  adManager.canOfferRewarded = () => true;
+  adManager.isRewardedLoading = () => false;
+  const scene = new BattleScene(1, db, fakeNet, adManager, audio, () => {}, () => {}, {});
+  scene.triggerLose();
+  scene.render(fakeCtx);
+  assert.ok(scene.uiHitboxes.reviveBtn, 'revive entry remains visible when ad is failed but retryable');
+  const b = scene.uiHitboxes.reviveBtn;
+  scene.handleTap(b.x + b.w / 2, b.y + b.h / 2);
+  assert.equal(adManager.showRewardedCalls[adManager.showRewardedCalls.length - 1], 'battle_revive');
+  assert.equal(scene.adUsedThisRun, true);
+  assert.equal(db.save.coins, dbBefore, 'revive does not touch server/offline coin wallet');
 });
 
 await test('BattleScene endless offline: explicit not-ranked message + offline wallet reward', async () => {

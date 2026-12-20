@@ -173,7 +173,7 @@ async function main() {
       network,
       { pauseBgm() {}, resumeBgm() {} },
       {
-        configStatus: { configValid: true, adsEnabled: true },
+        configStatus: { configValid: true, serverValid: true, adsEnabled: true },
         adUnitIds: {
           REWARDED_VIDEO: 'adunit-1234567890abcdef',
           INTERSTITIAL: 'adunit-abcdef1234567890',

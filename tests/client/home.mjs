@@ -233,6 +233,20 @@ await test('HomeScene online ad checkin unconfirmed: sync state blocks rewatch a
   assert.ok(__wxMock.toasts.some((t) => String(t.title).indexOf('已到账') >= 0));
 });
 
+await test('HomeScene daily rewarded limit hides ad checkin entry even if the ad instance is ready', async () => {
+  const db = new DataBus();
+  db.save.lastCheckinDate = '';
+  const net = makeNetwork('online', []);
+  const adManager = makeAdManager();
+  adManager.isRewardedAvailable = () => true;
+  adManager.canOfferRewarded = () => false;
+  const scene = new HomeScene(db, net, adManager, audio, () => {}, () => {});
+  scene.modal = 'daily';
+  scene.render(fakeCtx);
+  assert.equal(scene.hitboxes.dailyClaimAd, null, 'ad entry is hidden once daily rewarded limit is reached');
+  assert.ok(scene.hitboxes.dailyClaim, 'normal checkin remains available');
+});
+
 await test('HomeScene online ad checkin cancel: resets state, no claim', async () => {
   const db = new DataBus();
   db.save.lastCheckinDate = '';

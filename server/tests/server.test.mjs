@@ -1336,6 +1336,10 @@ test('non-security economy, upgrade, skin, achievement, sync, leaderboard, ad-ev
     assert.equal(config.data.adPolicy.ssvRequired, true);
     assert.equal(config.data.adPolicy.dailyCheckinCoins, 100);
     assert.equal(config.data.adPolicy.dailyAdCheckinCoins, 300);
+    assert.equal(config.data.adPolicy.interstitialCooldownSec, 90);
+    assert.equal(config.data.adPolicy.minLevelForInterstitial, 3);
+    assert.equal(config.data.adPolicy.dailyInterstitialLimit, 6);
+    assert.equal(config.data.adPolicy.newUserProtectHours, 0);
 
     const checkin = await post(ctx, '/api/checkin', token, {
       withAd: false,

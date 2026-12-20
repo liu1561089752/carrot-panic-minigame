@@ -87,6 +87,9 @@ export default class Main {
       (chapterIdx) => this.showStages(chapterIdx),
       () => this.startBattle(LEVEL_CONFIGS.length, { endless: true })
     );
+    if (this.adManager && typeof this.adManager.kickRewardedLoad === 'function') {
+      this.adManager.kickRewardedLoad();
+    }
   }
 
   showStages(chapterIdx) {
@@ -100,6 +103,9 @@ export default class Main {
       (levelId) => this.startBattle(levelId),
       this.network
     );
+    if (this.adManager && typeof this.adManager.kickRewardedLoad === 'function') {
+      this.adManager.kickRewardedLoad();
+    }
   }
 
   startBattle(levelId, opts) {
@@ -117,6 +123,9 @@ export default class Main {
       (nextId, nextOpts) => this.startBattle(nextId, nextOpts),
       opts
     );
+    if (this.adManager && typeof this.adManager.kickRewardedLoad === 'function') {
+      this.adManager.kickRewardedLoad();
+    }
   }
 
   bindInput() {
@@ -160,7 +169,14 @@ export default class Main {
     if (wx.onShow) {
       wx.onShow(() => {
         this.lastTime = Date.now();
-        if (this.audio && (!this.adManager || !this.adManager.isShowingAd)) {
+        const adShowing = Boolean(
+          this.adManager && (
+            (typeof this.adManager.isAnyAdShowing === 'function' && this.adManager.isAnyAdShowing()) ||
+            this.adManager.isShowingAd ||
+            this.adManager.interstitialState === 'showing'
+          )
+        );
+        if (this.audio && !adShowing) {
           this.audio.resumeBgm();
         }
         if (this.adManager && this.adManager.onForeground) {
@@ -191,7 +207,14 @@ export default class Main {
     }
     if (wx.onAudioInterruptionEnd) {
       wx.onAudioInterruptionEnd(() => {
-        if (this.audio && (!this.adManager || !this.adManager.isShowingAd)) {
+        const adShowing = Boolean(
+          this.adManager && (
+            (typeof this.adManager.isAnyAdShowing === 'function' && this.adManager.isAnyAdShowing()) ||
+            this.adManager.isShowingAd ||
+            this.adManager.interstitialState === 'showing'
+          )
+        );
+        if (this.audio && !adShowing) {
           this.audio.resumeBgm();
         }
       });

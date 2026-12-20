@@ -44,6 +44,26 @@ export default class StageSelectScene {
     return online ? (save.coins || 0) : (save.offlineCoins || 0);
   }
 
+  canOfferRewardedAd() {
+    const ad = this.adManager;
+    if (!ad) return false;
+    if (typeof ad.canOfferRewarded === 'function') return ad.canOfferRewarded();
+    return Boolean(typeof ad.isRewardedAvailable === 'function' && ad.isRewardedAvailable());
+  }
+
+  isRewardedLoadingForUi() {
+    const ad = this.adManager;
+    return Boolean(ad && typeof ad.isRewardedLoading === 'function' && ad.isRewardedLoading());
+  }
+
+  rewardedActionLabel(baseLabel) {
+    const ad = this.adManager;
+    if (ad && typeof ad.isRewardedAvailable === 'function' && !ad.isRewardedAvailable()) {
+      return this.isRewardedLoadingForUi() ? '广告加载中...' : '点击加载广告';
+    }
+    return baseLabel;
+  }
+
   update(dt) {
     this.time += dt;
   }
@@ -259,7 +279,7 @@ export default class StageSelectScene {
       infoCardY + 22
     );
 
-    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const hasAd = this.canOfferRewardedAd();
     ctx.font = `700 11px ${FONT_FAMILY}`;
     ctx.fillStyle = PALETTE.INK_SOFT;
     ctx.fillText(selLv.desc.slice(0, hasAd ? 22 : 28), cardX + 14, infoCardY + 46);
@@ -272,7 +292,7 @@ export default class StageSelectScene {
       drawJellyButton(ctx, supRect.x, supRect.y, supRect.w, supRect.h, {
         fill: armed ? PALETTE.MINT_LIGHT : PALETTE.YELLOW,
         icon: armed ? null : drawTvAdIcon,
-        label: armed ? '开局补给就绪' : '开局随机秘宝',
+        label: armed ? '开局补给就绪' : this.rewardedActionLabel('看视频随机秘宝'),
         textColor: PALETTE.INK,
         textStrokeWidth: 0,
         fontSize: 10,

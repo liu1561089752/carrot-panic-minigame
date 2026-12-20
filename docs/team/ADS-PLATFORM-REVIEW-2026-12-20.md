@@ -12,10 +12,10 @@
 | 议题 | 结论 | 性质 |
 | --- | --- | --- |
 | 当前可用广告类型 | 激励视频、插屏、Banner（已停止维护）、原生模板；格子广告也已停止维护。项目基础库 3.18.2 满足全部最低版本要求。 | 【官方】 |
-| 激励视频 SSV | 项目 `libVersion=3.18.2 ≥ 3.10.3`，能力可用；但当前代码尚未实现 `/api/ad/ssv`、`/api/ad/intent` 与 `setServerSideVerificationData`，仅有 `docs/team/API-CONTRACT-2026-12-20.md` 契约。当前直接上线仍保留“客户端伪造完播”的 P0 风险。 | 【官方】+代码现状 |
+| 激励视频 SSV | 项目 `libVersion=3.18.2 ≥ 3.10.3`；已实现 `/api/ad/ssv`、`/api/ad/intent`、`/api/ad/intent/status` 与 `setServerSideVerificationData`，奖励由可信回调入账，客户端完播后轮询/对账。仍缺真实流量主后台配置与真机联调。 | 【官方】+已实现 |
 | 传统 Banner | 不建议新接入：官方文档写明从基础库 3.5.5 起 `wx.createBannerAd` 停止维护，建议改用原生模板 `wx.createCustomAd`。 | 【官方】 |
 | 原生模板（“Banner 类”替代） | 可作为二期实验，但只建议在大厅等非战斗、非核心流程界面预留布局后展示；选关页、战斗界面、任何核心按钮附近均不建议。 | 【建议】 |
-| 插屏 | 现有“仅胜利后 next/home 触发 + 120s 冷却 + 至少 2 关 + 激励后 90s 抑制”方向正确；缺每日上限、跨启动持久化、新用户首日保护。平台另有未公开具体阈值的频率限制（错误码 2001/2002/2003）。 | 【官方】+【建议】 |
+| 插屏 | 当前策略已按上线前评审调整为：`minLevelForInterstitial=3`、`interstitialCooldownSec=90`、`dailyInterstitialLimit=6`、`newUserProtectHours=0`（前 2 关由关卡门槛保护）；胜利 next/home 与“失败且未用复活广告离开”均纳入触发，激励后抑制 90s。平台仍存在未公开阈值的频率限制。 | 【官方】+已实现+【建议】 |
 | 数据与收入 | 官方有“广告数据接口”和“小游戏数据分析/商业化工具箱”；客户端 `/api/ad-event` 只是行为埋点，不能作为收入或 ARPDAU 依据。 | 【官方】 |
 | 最大上线阻塞 | 流量主开通、真实广告位 ID、生产 HTTPS 域名、SSV 回调配置（URL/Token/EncodingAESKey）和服务器环境变量。 | 【官方】+【建议】 |
 
@@ -63,12 +63,13 @@
 - **测试位**：本次核对的官方文档未提供“未开通流量主即可用的公共测试广告位 ID”；官方只说明开通门槛与广告组件接入。社区中未开通账号使用其他 `adUnitId` 的案例出现加载失败，不能作为稳定测试方案。
 - **审核/广告位**：官方未给出广告位审核时长、素材审核细则的统一说明；新建广告位后是否立即出广告、是否需要广告审核，以流量主后台状态为准。
 
-### 1.3 本项目现状
+### 1.3 本项目现状（2026-12-20 本轮修复后）
 
 - 基础库 `3.18.2` 高于所有相关 API 的最低要求（SSV 3.10.3、插屏 2.6.0、原生模板 2.11.1、激励 2.0.4），**技术上可用**【官方+代码】。
-- `js/config/ads.js` 目前只有 `REWARDED_VIDEO`、`INTERSTITIAL` 两个占位 `adunit-placeholder-*`，`SERVER_BASE_URL='http://127.0.0.1:3000'`；无 Banner/原生模板广告位，也无 SSV Token/EncodingAESKey 配置【代码】。
-- `js/core/adManager.js` 只实现激励视频与插屏；没有调用 `setServerSideVerificationData`，没有 intent，也没有 Banner/CustomAd 适配【代码】。
-- `server/server.js` 只有 `/api/ad-event`，没有 `/api/ad/ssv`、`/api/ad/intent`；`server/.env.example` 无 `WX_AD_SSV_*`【代码】。`docs/team/API-CONTRACT-2026-12-20.md` 中的 SSV/intent 是**目标契约，不是已实现能力**。
+- `js/config/ads.js` 已按 `develop/trial/release` 环境分离：develop 使用本地地址与占位广告位；trial/release 的 `PRODUCTION_SERVER_BASE_URL`、`PRODUCTION_AD_UNIT_IDS` 仍为空（需用户从流量主后台填写），禁止把占位值、IP 或虚构域名当生产配置【代码】。
+- `js/core/adManager.js` 已实现激励视频与插屏的加载/展示状态机、SSV 前 `setServerSideVerificationData`、intent 预检/取消、202 轮询后的待对账恢复、关闭看门狗、每日次数与冷却、失败重拉；未接入 Banner/原生模板适配（本轮调研结论是不建议首发接传统 Banner）【代码】。
+- `server/server.js` 已实现 `/api/ad/ssv`、`/api/ad/intent`、`/api/ad/intent/cancel`、`/api/ad/intent/status`；生产模式强制要求 `WX_AD_SSV_TOKEN` / `WX_AD_SSV_ENCODING_AES_KEY`。SSV 奖励先同步 `fsync` + 原子 rename 落盘，失败返回 500 并回滚内存，不把客户端完播当作发奖凭证【代码】。
+- 仍有明确的**真机边界**：本轮测试使用 Node 模拟微信 `wx.request`/广告实例和本地生成的合法 SSV 密文，不等于微信开发者工具真机、流量主后台或真实广告投放验证；正式接入前必须在真机完成“看广告 → 微信回调 → 奖励到账/重试/重放”闭环【代码/测试边界】。
 
 ---
 
@@ -87,7 +88,7 @@
 | 5 | 开发者服务器 | 用户满足奖励条件后，微信广告服务端回调开发者 URL；验签、解密、映射 intent、幂等校验、发奖，返回 `{"is_valid": true}` | 奖励回调字段为 `signature/timestamp/nonce/encrypt`；文档明确“如无特定要求，返回 `is_valid` 为 `true` 即可完成回调流程” |
 | 6 | 客户端/服务端 | 前端 `onClose` 只作为交互/取消信号；发奖以 SSV 回调为准，客户端通过轮询或服务端状态查询确认到账 | 官方说明前端回调与服务端回调是两次回调，服务端回调可能延迟；奖励重要时建议等服务端回调后下发 |
 
-**关键点：** 官方 Q&A 明确 SSV 的目的是“帮助开发者应对外挂作弊，如直接跳过广告获取奖励”；它本身是可选能力，但**对本项目不是可选项**——当前 `AdManager` 只监听客户端 `onClose`，而客户端环境可被篡改，必须由服务端回调作为发奖凭证。
+**关键点：** 官方 Q&A 明确 SSV 的目的是“帮助开发者应对外挂作弊，如直接跳过广告获取奖励”。本轮已把客户端 `onClose` 降级为交互/轮询触发信号，奖励以 SSV 回调入账为准；真机仍需确认平台回调时序与失败重试行为。
 
 ### 2.2 回调协议要点
 
@@ -149,13 +150,13 @@
 | 检查项 | 官方要求 | 本项目现状 | 结论 |
 | --- | --- | --- | --- |
 | 基础库版本 | `setServerSideVerificationData` 需 3.10.3+ | `project.config.json` 为 3.18.2 | **满足**【官方】 |
-| 客户端调用 | `show()` 前调用 `setServerSideVerificationData` | `adManager.js` 中无此调用，`showRewarded` 未接收 SSV 数据 | **未接入**，需改造 |
-| 服务端 URL 校验 | GET 验签并返回 `echostr` | `server.js` 无 `/api/ad/ssv` | **未实现** |
-| 服务端奖励回调 | 验签、URL 解码、AES-256-CBC 解密、发奖、返回 `is_valid` | 无实现；仅有 `/api/ad-event` | **未实现** |
-| 回调 URL 生产可用性 | 必须公网域名，不能 IP | `SERVER_BASE_URL='http://127.0.0.1:3000'` | **生产不可用**，需 HTTPS 域名 |
-| 真实广告位 | 需流量主后台创建 `adunit-*` | `adunit-placeholder-*` | **生产不可用**，需真实 ID |
-| Token/EncodingAESKey | 后台配置并写入服务端环境 | `.env.example` 无 `WX_AD_SSV_*` | **缺失**，需用户提供/配置 |
-| 客户端版本兼容 | 低版本需兼容处理 | 3.18.2 满足，但仍建议 `if (ad.setServerSideVerificationData)` 特性检测 | **满足**【建议保留检测】 |
+| 客户端调用 | `show()` 前调用 `setServerSideVerificationData` | `adManager.js` 在 SSV 广告位展示前写入 intent 数据并特性检测 | **已实现（Node mock 已测，真机待验）** |
+| 服务端 URL 校验 | GET 验签并返回 `echostr` | `server.js` `/api/ad/ssv` 支持，测试覆盖 | **已实现** |
+| 服务端奖励回调 | 验签、AES 解密、发奖、返回 `is_valid` | 已实现；发奖前同步落盘，失败 500 回滚 | **已实现；真实回调待真机** |
+| 回调 URL 生产可用性 | 必须公网域名，不能 IP | develop 仍为 `http://127.0.0.1:3000`；生产 URL 需填写 | **生产配置待用户提供** |
+| 真实广告位 | 需流量主后台创建 `adunit-*` | develop 为占位值，生产 ID 留空 | **生产配置待用户提供** |
+| Token/EncodingAESKey | 后台配置并写入服务端环境 | `.env.example` 已加 `WX_AD_SSV_*`，生产模式强制校验 | **代码满足，值待用户填写** |
+| 客户端版本兼容 | 低版本需兼容处理 | 3.18.2 满足，仍保留 `if (ad.setServerSideVerificationData)` 特性检测 | **满足**【建议保留检测】 |
 
 ### 2.4 契约文档需要 Lead 特别注意的点
 
@@ -254,7 +255,24 @@
 | 无新用户首日保护 | 缺口（当前仅 `minLevel=2`） | 首次会话/注册 24h 内不展示，或 `minLevelForInterstitial` 提高到 3~4 |
 | 未区分平台拒绝原因 | `show()` catch 只记录 `show_error` | 2001/2002 属于“平台不允许”，不应重试；2004/2005 可重建实例并退避 |
 
-### 4.3 建议策略（首发参数）【建议，非官方阈值】
+#### 4.2.1 2026-12-20 上线前策略调整（当前实现）
+
+依据本轮任务书的产品决策，当前代码与 `/api/config` 默认值已改为：
+
+| 参数 | 当前值 | 实现位置 |
+| --- | --- | --- |
+| `minLevelForInterstitial` | `3`（前 2 关保护） | `js/config/ads.js`、`server/server.js` |
+| `newUserProtectHours` | `0`（不再叠加 24h 硬保护） | 同上 |
+| `interstitialCooldownSec` | `90` | 同上 |
+| `dailyInterstitialLimit` | `6` | 同上 |
+| `interstitialRewardedSuppressSec` | `90` | 同上 |
+| 失败离开触发 | 关卡失败且 `!adUsedThisRun` 时，点“回大厅/重开”也调用 `maybeShowInterstitial` 计数；使用过复活广告的失败不计数 | `js/scenes/battleScene.js` |
+| 插屏期间暂停 | `BattleScene.update()` 在 `interstitialState==='showing'` 时暂停战斗；插屏前暂停 BGM，在 `onClose`、show 失败、超时兜底与回前台时恢复 | `js/scenes/battleScene.js`、`js/core/adManager.js`、`js/main.js` |
+| 每日上限 UI | `AdManager.canOfferRewarded()` 统一判断每日激励上限，场景据此隐藏入口 | `js/core/adManager.js` 与三个场景 |
+
+说明：下面的 4.3 表格是研究阶段的初版参数建议（历史记录），自本节调整后以本节代码为准；实际频率仍必须在真机灰度中按留存和投诉数据回调。
+
+### 4.3 建议策略（首发参数）【建议，非官方阈值；已被 4.2.1 产品决策调整覆盖】
 
 | 参数 | 首发建议 | 说明 |
 | --- | --- | --- |

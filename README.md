@@ -89,9 +89,9 @@ npm test
 
 该命令会依次执行：
 
-1. `server` 17 项 `node:test`：SSV 签名/解密/伪造/重放、签到、关卡会话、双倍广告凭证、无尽进度、排行榜、经济、周重置、幂等墓碑、数据分析、旧缓存迁移等。
+1. `server` 18 项 `node:test`：SSV 签名/解密/伪造/重放与持久化回滚、签到、关卡会话、双倍广告凭证、intent 频控/取消、无尽进度、排行榜、经济、周重置、幂等墓碑、数据分析、旧缓存迁移等。
 2. 24 关配置校验（`server/scripts/validate-levels.mjs`）：路径连续性、越界、传送门、障碍冲突、敌人/塔类型、空波次、可建造区等；当前输出 `levels=24 waves=130 enemySpawns=1860 obstacles=193 wifiTiles=64 portals=7 buildableCells=716`。
-3. 客户端 mock/契约测试（`tests/client/`，24 项）：配置 fail-closed、DataBus 迁移与离线钱包、NetworkClient 状态机/重试/202 轮询、AdManager SSV 预检/关闭看门狗、BattleScene/HomeScene 结算、真实 AdManager + 真实 NetworkClient + 真实服务端的端到端流程。
+3. 客户端 mock/契约测试（`tests/client/`，33 项）：配置 fail-closed、打包隔离与广告合规文案、DataBus 迁移/离线钱包/待对账广告、NetworkClient 状态机/重试/202 轮询/对账、AdManager SSV 预检/关闭看门狗/配置解耦/重试/冷却/插屏 BGM、BattleScene/HomeScene 结算与插屏暂停、真实 AdManager + 真实 NetworkClient + 真实服务端的端到端流程，以及 15 秒轮询超时后的延迟到账恢复。
 4. 端到端测试会临时监听 `127.0.0.1:3000`，请确保该端口空闲。
 
 单独执行：

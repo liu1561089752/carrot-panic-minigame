@@ -322,7 +322,9 @@ export default class BattleScene {
       this.paused ||
       this.relicChoices ||
       this.skillRescueSkill ||
-      (this.adManager && this.adManager.isShowingAd)
+      (this.adManager && (this.adManager.isShowingAd ||
+        (this.adManager.isAnyAdShowing && this.adManager.isAnyAdShowing()) ||
+        this.adManager.interstitialState === 'showing'))
     ) {
       this.carrot.update(dtRaw * 0.5);
       return;
@@ -867,6 +869,9 @@ export default class BattleScene {
   }
 
   openRelicChoice() {
+    if (this.adManager && typeof this.adManager.kickRewardedLoad === 'function') {
+      this.adManager.kickRewardedLoad();
+    }
     const eligible = RELIC_POOL.filter((r) => {
       const stacks = this.relicStacks[r.id] || 0;
       if (r.maxStacks && stacks >= r.maxStacks) return false;
@@ -899,7 +904,7 @@ export default class BattleScene {
     if (!free) {
       if (this.freezeCd > 0) return;
       if (this.gold < 70) {
-        if (this.adManager && this.adManager.isRewardedAvailable()) {
+        if (this.canOfferRewardedAd()) {
           this.skillRescueSkill = 'freeze';
         } else {
           this.particles.showBanner('金币不足 70，消灭怪物赚金币吧！', 1.1);
@@ -922,7 +927,7 @@ export default class BattleScene {
   triggerNukeAll() {
     if (this.nukeCd > 0) return;
     if (this.gold < 110) {
-      if (this.adManager && this.adManager.isRewardedAvailable()) {
+      if (this.canOfferRewardedAd()) {
         this.skillRescueSkill = 'nuke';
       } else {
         this.particles.showBanner('金币不足 110，继续攒钱放核弹！', 1.1);
@@ -958,6 +963,9 @@ export default class BattleScene {
   }
 
   triggerWin() {
+    if (this.adManager && typeof this.adManager.kickRewardedLoad === 'function') {
+      this.adManager.kickRewardedLoad();
+    }
     this.relicChoices = null;
     this.skillRescueSkill = null;
     this.paused = false;
@@ -1351,6 +1359,9 @@ export default class BattleScene {
   }
 
   triggerLose() {
+    if (this.adManager && typeof this.adManager.kickRewardedLoad === 'function') {
+      this.adManager.kickRewardedLoad();
+    }
     this.resultState = 'lose';
     this.audio.play('ouch', 100);
     if (this.isEndless) {
@@ -1362,7 +1373,7 @@ export default class BattleScene {
         source: 'pending',
         serverConfirmed: false,
       };
-      const canRevive = !this.adUsedThisRun && Boolean(this.adManager && this.adManager.isRewardedAvailable());
+      const canRevive = !this.adUsedThisRun && this.canOfferRewardedAd();
       if (!canRevive) {
         this.finalizeEndlessRun();
       } else {
@@ -1523,7 +1534,7 @@ export default class BattleScene {
   }
 
   renderFloatingActionPills(ctx) {
-    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const hasAd = this.canOfferRewardedAd();
     const showAirdrop = hasAd && !this.airdropUsed && this.waveIndex <= 1;
     const showEarly = !this.waveRunning && this.enemies.length === 0 && (this.isEndless || !this.allWavesDone);
 
@@ -1538,7 +1549,7 @@ export default class BattleScene {
       drawJellyButton(ctx, rect.x, rect.y, rect.w, rect.h, {
         fill: PALETTE.YELLOW,
         icon: drawTvAdIcon,
-        label: '空降3级神塔',
+        label: this.rewardedActionLabel('看视频空降3级塔'),
         textColor: PALETTE.INK,
         textStrokeWidth: 0,
         fontSize: 11,
@@ -1680,7 +1691,7 @@ export default class BattleScene {
 
     const fRect = { x: x + pad, y: y + 7, w: btnW, h: btnH };
     this.uiHitboxes.skillFreeze = fRect;
-    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const hasAd = this.canOfferRewardedAd();
     const fReady = this.freezeCd <= 0 && this.gold >= 70;
     const fCanFreeAd = hasAd && this.freezeCd <= 0 && this.gold < 70;
     drawJellyButton(ctx, fRect.x, fRect.y, fRect.w, fRect.h, {
@@ -1897,7 +1908,7 @@ export default class BattleScene {
     drawJellyButton(ctx, okBtn.x, okBtn.y, okBtn.w, okBtn.h, {
       fill: PALETTE.MINT,
       icon: drawTvAdIcon,
-      label: '免费释放一次',
+      label: this.rewardedActionLabel('看视频免费释放一次'),
       fontSize: 15,
       lip: 4,
     });
@@ -1917,7 +1928,7 @@ export default class BattleScene {
     ctx.fillStyle = 'rgba(63, 46, 38, 0.65)';
     ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
 
-    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const hasAd = this.canOfferRewardedAd();
     const mw = Math.min(354, SCREEN_WIDTH - 24);
     const mh = hasAd ? 360 : 302;
     const mx = (SCREEN_WIDTH - mw) / 2;
@@ -1979,7 +1990,7 @@ export default class BattleScene {
       drawJellyButton(ctx, rerollRect.x, rerollRect.y, rerollRect.w, rerollRect.h, {
         fill: PALETTE.WHITE,
         icon: drawTvAdIcon,
-        label: '换一批',
+        label: this.rewardedActionLabel('看视频换一批'),
         fontSize: 13,
         textColor: PALETTE.INK,
         textStrokeWidth: 0,
@@ -1988,7 +1999,7 @@ export default class BattleScene {
       drawJellyButton(ctx, allRect.x, allRect.y, allRect.w, allRect.h, {
         fill: PALETTE.YELLOW,
         icon: drawTvAdIcon,
-        label: '全都要!',
+        label: this.rewardedActionLabel('看视频全都要!'),
         fontSize: 13,
         textColor: PALETTE.INK,
         textStrokeWidth: 0,
@@ -2048,6 +2059,34 @@ export default class BattleScene {
     ctx.restore();
   }
 
+  canOfferRewardedAd() {
+    const ad = this.adManager;
+    if (!ad) return false;
+    if (typeof ad.canOfferRewarded === 'function') return ad.canOfferRewarded();
+    return Boolean(typeof ad.isRewardedAvailable === 'function' && ad.isRewardedAvailable());
+  }
+
+  maybeTriggerInterstitialOnLeave() {
+    if (!this.adManager || typeof this.adManager.maybeShowInterstitial !== 'function') return;
+    if (this.isEndless) return;
+    if (this.resultState === 'win' || (this.resultState === 'lose' && !this.adUsedThisRun)) {
+      this.adManager.maybeShowInterstitial(this.level.id);
+    }
+  }
+
+  isRewardedLoadingForUi() {
+    const ad = this.adManager;
+    return Boolean(ad && typeof ad.isRewardedLoading === 'function' && ad.isRewardedLoading());
+  }
+
+  rewardedActionLabel(baseLabel) {
+    const ad = this.adManager;
+    if (ad && typeof ad.isRewardedAvailable === 'function' && !ad.isRewardedAvailable()) {
+      return this.isRewardedLoadingForUi() ? '广告加载中...' : '点击加载广告';
+    }
+    return baseLabel;
+  }
+
   getPendingDoubleAd() {
     if (!this.databus || typeof this.databus.getPendingAdIntents !== 'function') return null;
     const list = this.databus.getPendingAdIntents();
@@ -2082,7 +2121,7 @@ export default class BattleScene {
 
     const isWin = this.resultState === 'win';
     const summary = this.rewardSummary || { stars: 0, goldenCarrot: false, allClear: false, rewardCoins: 0 };
-    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const hasAd = this.canOfferRewardedAd();
     const pendingDoubleAd = isWin ? this.getPendingDoubleAd() : null;
     const isEndlessLose = !isWin && this.isEndless;
     const pendingWin = isWin && this.completionState === 'pending';
@@ -2183,8 +2222,8 @@ export default class BattleScene {
           icon: drawTvAdIcon,
           label: pendingDoubleAd
             ? '广告奖励同步中，稍后自动到账'
-            : (this.doublePending ? '正在确认双倍奖励...' : `双倍领币 (+${summary.rewardCoins})`),
-          fontSize: pendingDoubleAd ? 13 : 15,
+            : (this.doublePending ? '正在确认双倍奖励...' : this.rewardedActionLabel(`看视频双倍领币 +${summary.rewardCoins}`)),
+          fontSize: 13,
           disabled: this.doublePending || Boolean(pendingDoubleAd),
         });
       }
@@ -2278,7 +2317,7 @@ export default class BattleScene {
         drawJellyButton(ctx, bRevive.x, bRevive.y, bRevive.w, bRevive.h, {
           fill: PALETTE.MINT,
           icon: drawTvAdIcon,
-          label: '满血复活 +180金币',
+          label: this.rewardedActionLabel('看视频满血复活 +180币'),
           fontSize: 14,
         });
       }
@@ -2518,7 +2557,7 @@ export default class BattleScene {
         return;
       }
       if (this.uiHitboxes.nextBtn && pointInRect(x, y, this.uiHitboxes.nextBtn)) {
-        this.adManager.maybeShowInterstitial(this.level.id);
+        this.maybeTriggerInterstitialOnLeave();
         const nextId = this.level.id < LEVEL_CONFIGS.length ? this.level.id + 1 : this.level.id;
         this.onNextLevel(nextId);
         return;
@@ -2526,13 +2565,14 @@ export default class BattleScene {
       if (this.uiHitboxes.restartBtn && pointInRect(x, y, this.uiHitboxes.restartBtn)) {
         if (this.resultState === 'lose') this.reportLevelFailureOnce();
         if (this.isEndless) this.finalizeEndlessRun();
+        this.maybeTriggerInterstitialOnLeave();
         this.onNextLevel(this.level.id, { endless: this.isEndless });
         return;
       }
       if (this.uiHitboxes.homeBtn && pointInRect(x, y, this.uiHitboxes.homeBtn)) {
         if (this.resultState === 'lose') this.reportLevelFailureOnce();
         if (this.isEndless) this.finalizeEndlessRun();
-        if (this.resultState === 'win') this.adManager.maybeShowInterstitial(this.level.id);
+        this.maybeTriggerInterstitialOnLeave();
         this.onExitHome();
       }
       return;
