@@ -7,7 +7,9 @@
 1. `4bf8007` fix(server): make SSV reward persistence durable and rollback-safe
 2. `d80cfcf` fix(server): separate ad-intent rate limits from verified reward quotas
 3. `ebcb620` fix(ads): persist pending SSV intents and reconcile delayed rewards
-4. 本文件所在提交：AdManager 配置解耦/失败重试/冷却/每日上限、插屏战斗与 BGM 暂停、失败入口计数、打包隔离、合规文案、插屏参数与文档同步
+4. `7506851` fix(ads): harden ad retry, interstitial safety, compliance and packaging
+5. `01bf0ad` docs: link first-round log to prelaunch remediation
+6. `8c332fe` test(ads): cover SSV early-close intent cancellation
 
 ## 对应六项整改
 
