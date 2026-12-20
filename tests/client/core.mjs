@@ -679,6 +679,11 @@ await test('AdManager SSV precheck, callbacks, caps, single instances', async ()
       calls.push({ type: 'intent', placement });
       return Promise.resolve({ ok: true, intentId: 'intent-xyz', placement });
     },
+    cancelCalls: [],
+    cancelAdIntent(intentId, reason) {
+      this.cancelCalls.push({ intentId, reason });
+      return Promise.resolve({ ok: true });
+    },
     reportAdEvent(openId, placement, outcome) { calls.push({ type: 'telemetry', placement, outcome }); },
   };
   const audio = { pauseBgm() {}, resumeBgm() {} };
@@ -750,6 +755,23 @@ await test('AdManager SSV precheck, callbacks, caps, single instances', async ()
   assert.deepEqual(doublePayload, { adIntentId: 'intent-double', placement: 'win_double_coins' });
   await sleep(400);
   assert.equal(adm.isRewardedAvailable(), true);
+
+  // 4.1c SSV user closes early: cancel server intent, clear pending record, no reward.
+  databus.save.pendingAdIntents = [];
+  calls.length = 0;
+  let ssvSkipReason = null;
+  let ssvSkipReward = false;
+  adm.showRewarded('daily_checkin_3x', () => { ssvSkipReward = true; }, (r) => { ssvSkipReason = r; });
+  await sleep(10);
+  assert.ok(databus.getPendingAdIntent('daily_checkin_3x'), 'SSV intent is persisted before ad close');
+  rewarded.emitClose({ isEnded: false });
+  assert.equal(ssvSkipReason, 'SKIPPED');
+  assert.equal(ssvSkipReward, false);
+  assert.equal(fakeNetwork.cancelCalls.length, 1, 'early close must cancel the server intent');
+  assert.equal(fakeNetwork.cancelCalls[0].intentId, 'intent-double');
+  assert.equal(fakeNetwork.cancelCalls[0].reason, 'user_skipped');
+  assert.equal(databus.getPendingAdIntent('daily_checkin_3x'), null, 'cancelled intent must not stay pending');
+  await sleep(400);
 
   // 4.2 intent failure -> cancel, no show
   calls.length = 0;
