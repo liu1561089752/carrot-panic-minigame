@@ -322,7 +322,9 @@ export default class BattleScene {
       this.paused ||
       this.relicChoices ||
       this.skillRescueSkill ||
-      (this.adManager && this.adManager.isShowingAd)
+      (this.adManager && (this.adManager.isShowingAd ||
+        (this.adManager.isAnyAdShowing && this.adManager.isAnyAdShowing()) ||
+        this.adManager.interstitialState === 'showing'))
     ) {
       this.carrot.update(dtRaw * 0.5);
       return;
@@ -867,6 +869,9 @@ export default class BattleScene {
   }
 
   openRelicChoice() {
+    if (this.adManager && typeof this.adManager.kickRewardedLoad === 'function') {
+      this.adManager.kickRewardedLoad();
+    }
     const eligible = RELIC_POOL.filter((r) => {
       const stacks = this.relicStacks[r.id] || 0;
       if (r.maxStacks && stacks >= r.maxStacks) return false;
@@ -899,7 +904,7 @@ export default class BattleScene {
     if (!free) {
       if (this.freezeCd > 0) return;
       if (this.gold < 70) {
-        if (this.adManager && this.adManager.isRewardedAvailable()) {
+        if (this.canOfferRewardedAd()) {
           this.skillRescueSkill = 'freeze';
         } else {
           this.particles.showBanner('金币不足 70，消灭怪物赚金币吧！', 1.1);
@@ -922,7 +927,7 @@ export default class BattleScene {
   triggerNukeAll() {
     if (this.nukeCd > 0) return;
     if (this.gold < 110) {
-      if (this.adManager && this.adManager.isRewardedAvailable()) {
+      if (this.canOfferRewardedAd()) {
         this.skillRescueSkill = 'nuke';
       } else {
         this.particles.showBanner('金币不足 110，继续攒钱放核弹！', 1.1);
@@ -958,6 +963,9 @@ export default class BattleScene {
   }
 
   triggerWin() {
+    if (this.adManager && typeof this.adManager.kickRewardedLoad === 'function') {
+      this.adManager.kickRewardedLoad();
+    }
     this.relicChoices = null;
     this.skillRescueSkill = null;
     this.paused = false;
@@ -1351,6 +1359,9 @@ export default class BattleScene {
   }
 
   triggerLose() {
+    if (this.adManager && typeof this.adManager.kickRewardedLoad === 'function') {
+      this.adManager.kickRewardedLoad();
+    }
     this.resultState = 'lose';
     this.audio.play('ouch', 100);
     if (this.isEndless) {
@@ -1362,7 +1373,7 @@ export default class BattleScene {
         source: 'pending',
         serverConfirmed: false,
       };
-      const canRevive = !this.adUsedThisRun && Boolean(this.adManager && this.adManager.isRewardedAvailable());
+      const canRevive = !this.adUsedThisRun && this.canOfferRewardedAd();
       if (!canRevive) {
         this.finalizeEndlessRun();
       } else {
@@ -1523,7 +1534,7 @@ export default class BattleScene {
   }
 
   renderFloatingActionPills(ctx) {
-    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const hasAd = this.canOfferRewardedAd();
     const showAirdrop = hasAd && !this.airdropUsed && this.waveIndex <= 1;
     const showEarly = !this.waveRunning && this.enemies.length === 0 && (this.isEndless || !this.allWavesDone);
 
@@ -1538,7 +1549,7 @@ export default class BattleScene {
       drawJellyButton(ctx, rect.x, rect.y, rect.w, rect.h, {
         fill: PALETTE.YELLOW,
         icon: drawTvAdIcon,
-        label: '空降3级神塔',
+        label: this.rewardedActionLabel('看视频空降3级塔'),
         textColor: PALETTE.INK,
         textStrokeWidth: 0,
         fontSize: 11,
@@ -1680,7 +1691,7 @@ export default class BattleScene {
 
     const fRect = { x: x + pad, y: y + 7, w: btnW, h: btnH };
     this.uiHitboxes.skillFreeze = fRect;
-    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const hasAd = this.canOfferRewardedAd();
     const fReady = this.freezeCd <= 0 && this.gold >= 70;
     const fCanFreeAd = hasAd && this.freezeCd <= 0 && this.gold < 70;
     drawJellyButton(ctx, fRect.x, fRect.y, fRect.w, fRect.h, {
@@ -1897,7 +1908,7 @@ export default class BattleScene {
     drawJellyButton(ctx, okBtn.x, okBtn.y, okBtn.w, okBtn.h, {
       fill: PALETTE.MINT,
       icon: drawTvAdIcon,
-      label: '免费释放一次',
+      label: this.rewardedActionLabel('看视频免费释放一次'),
       fontSize: 15,
       lip: 4,
     });
@@ -1917,7 +1928,7 @@ export default class BattleScene {
     ctx.fillStyle = 'rgba(63, 46, 38, 0.65)';
     ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
 
-    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const hasAd = this.canOfferRewardedAd();
     const mw = Math.min(354, SCREEN_WIDTH - 24);
     const mh = hasAd ? 360 : 302;
     const mx = (SCREEN_WIDTH - mw) / 2;
@@ -1979,7 +1990,7 @@ export default class BattleScene {
       drawJellyButton(ctx, rerollRect.x, rerollRect.y, rerollRect.w, rerollRect.h, {
         fill: PALETTE.WHITE,
         icon: drawTvAdIcon,
-        label: '换一批',
+        label: this.rewardedActionLabel('看视频换一批'),
         fontSize: 13,
         textColor: PALETTE.INK,
         textStrokeWidth: 0,
@@ -1988,7 +1999,7 @@ export default class BattleScene {
       drawJellyButton(ctx, allRect.x, allRect.y, allRect.w, allRect.h, {
         fill: PALETTE.YELLOW,
         icon: drawTvAdIcon,
-        label: '全都要!',
+        label: this.rewardedActionLabel('看视频全都要!'),
         fontSize: 13,
         textColor: PALETTE.INK,
         textStrokeWidth: 0,
@@ -2048,6 +2059,61 @@ export default class BattleScene {
     ctx.restore();
   }
 
+  canOfferRewardedAd() {
+    const ad = this.adManager;
+    if (!ad) return false;
+    if (typeof ad.canOfferRewarded === 'function') return ad.canOfferRewarded();
+    return Boolean(typeof ad.isRewardedAvailable === 'function' && ad.isRewardedAvailable());
+  }
+
+  maybeTriggerInterstitialOnLeave() {
+    if (!this.adManager || typeof this.adManager.maybeShowInterstitial !== 'function') return;
+    if (this.isEndless) return;
+    if (this.resultState === 'win' || (this.resultState === 'lose' && !this.adUsedThisRun)) {
+      this.adManager.maybeShowInterstitial(this.level.id);
+    }
+  }
+
+  isRewardedLoadingForUi() {
+    const ad = this.adManager;
+    return Boolean(ad && typeof ad.isRewardedLoading === 'function' && ad.isRewardedLoading());
+  }
+
+  rewardedActionLabel(baseLabel) {
+    const ad = this.adManager;
+    if (ad && typeof ad.isRewardedAvailable === 'function' && !ad.isRewardedAvailable()) {
+      return this.isRewardedLoadingForUi() ? '广告加载中...' : '点击加载广告';
+    }
+    return baseLabel;
+  }
+
+  getPendingDoubleAd() {
+    if (!this.databus || typeof this.databus.getPendingAdIntents !== 'function') return null;
+    const list = this.databus.getPendingAdIntents();
+    for (let i = list.length - 1; i >= 0; i--) {
+      const item = list[i];
+      if (!item || item.placement !== 'win_double_coins') continue;
+      if (this.winToken && item.winToken && item.winToken !== this.winToken) continue;
+      return item;
+    }
+    return null;
+  }
+
+  onAdRewardsReconciled(result) {
+    if (!result || !Array.isArray(result.recovered) || !this.winToken) return;
+    for (let i = 0; i < result.recovered.length; i++) {
+      const rec = result.recovered[i];
+      if (!rec || rec.placement !== 'win_double_coins') continue;
+      if (rec.winToken && rec.winToken !== this.winToken) continue;
+      this.doublePending = false;
+      this.doubleClaimed = true;
+      this.doubleAwardedCoins = Math.max(0, Math.floor(Number(rec.grantedCoins) || 0));
+      this.doubleMessage = '双倍奖励已到账（延迟同步）';
+      if (this.audio) this.audio.play('coin', 50);
+      return;
+    }
+  }
+
   renderResultModal(ctx) {
     ctx.save();
     ctx.fillStyle = 'rgba(63, 46, 38, 0.65)';
@@ -2055,12 +2121,13 @@ export default class BattleScene {
 
     const isWin = this.resultState === 'win';
     const summary = this.rewardSummary || { stars: 0, goldenCarrot: false, allClear: false, rewardCoins: 0 };
-    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    const hasAd = this.canOfferRewardedAd();
+    const pendingDoubleAd = isWin ? this.getPendingDoubleAd() : null;
     const isEndlessLose = !isWin && this.isEndless;
     const pendingWin = isWin && this.completionState === 'pending';
-    // 双倍按钮只在服务端确认首通（拿到 winToken）后展示；广告未就绪不显示假入口
+    // 双倍按钮只在服务端确认首通（拿到 winToken）后展示；广告未就绪时若有待对账 intent 仍展示同步态
     const showDbl = isWin && this.completionState === 'confirmed' && summary.firstClear === true &&
-      Boolean(this.winToken) && !this.doubleClaimed && (this.doublePending || hasAd);
+      Boolean(this.winToken) && !this.doubleClaimed && (this.doublePending || hasAd || Boolean(pendingDoubleAd));
     const showRetry = isWin && this.completionState === 'failed' && this.completionRetryable;
     const showRevive = !isWin && !this.adUsedThisRun && hasAd;
     const mw = Math.min(332, SCREEN_WIDTH - 28);
@@ -2129,6 +2196,9 @@ export default class BattleScene {
       } else if (this.doublePending) {
         statusMsg = '正在确认广告双倍奖励...';
         statusColor = '#D97706';
+      } else if (pendingDoubleAd) {
+        statusMsg = '广告奖励同步中，稍后自动到账';
+        statusColor = '#D97706';
       } else if (this.doubleMessage) {
         statusMsg = this.doubleMessage;
         statusColor = this.doubleClaimed ? '#059669' : '#DC2626';
@@ -2150,9 +2220,11 @@ export default class BattleScene {
         drawJellyButton(ctx, bDbl.x, bDbl.y, bDbl.w, bDbl.h, {
           fill: PALETTE.MINT,
           icon: drawTvAdIcon,
-          label: this.doublePending ? '正在确认双倍奖励...' : `双倍领币 (+${summary.rewardCoins})`,
-          fontSize: 15,
-          disabled: this.doublePending,
+          label: pendingDoubleAd
+            ? '广告奖励同步中，稍后自动到账'
+            : (this.doublePending ? '正在确认双倍奖励...' : this.rewardedActionLabel(`看视频双倍领币 +${summary.rewardCoins}`)),
+          fontSize: 13,
+          disabled: this.doublePending || Boolean(pendingDoubleAd),
         });
       }
 
@@ -2245,7 +2317,7 @@ export default class BattleScene {
         drawJellyButton(ctx, bRevive.x, bRevive.y, bRevive.w, bRevive.h, {
           fill: PALETTE.MINT,
           icon: drawTvAdIcon,
-          label: '满血复活 +180金币',
+          label: this.rewardedActionLabel('看视频满血复活 +180币'),
           fontSize: 14,
         });
       }
@@ -2385,6 +2457,23 @@ export default class BattleScene {
         return;
       }
       if (this.uiHitboxes.doubleBtn && pointInRect(x, y, this.uiHitboxes.doubleBtn) && !this.doubleClaimed && !this.doublePending) {
+        const pendingDouble = this.getPendingDoubleAd();
+        if (pendingDouble) {
+          if (typeof wx !== 'undefined' && wx.showToast) {
+            wx.showToast({ title: '广告奖励同步中，稍后自动到账', icon: 'none', duration: 1600 });
+          }
+          if (this.network && typeof this.network.reconcilePendingAdIntents === 'function') {
+            Promise.resolve(this.network.reconcilePendingAdIntents(this.databus)).then((result) => {
+              if (result && Array.isArray(result.recovered) && result.recovered.length) {
+                this.onAdRewardsReconciled(result);
+                if (typeof wx !== 'undefined' && wx.showToast) {
+                  wx.showToast({ title: '广告奖励已到账', icon: 'none', duration: 1600 });
+                }
+              }
+            }).catch(() => {});
+          }
+          return;
+        }
         if (this.completionState !== 'confirmed' || !this.winToken || !this.rewardSummary.firstClear) {
           if (typeof wx !== 'undefined' && wx.showToast) {
             wx.showToast({ title: '当前结算状态暂不可领取双倍奖励', icon: 'none', duration: 1400 });
@@ -2425,15 +2514,21 @@ export default class BattleScene {
               this.doubleMessage = '双倍奖励已由服务端确认到账';
               this.audio.play('coin', 50);
             } else {
-              // 未确认：不标记 doubleClaimed、不在本地加币；刷新权威 profile 以防 SSV 已到账
-              this.doubleMessage = formatNetworkError(res, '双倍奖励未确认，未到账');
+              // 未确认：不标记 doubleClaimed、不在本地加币；待对账记录存在时进入“同步中”安抚态，禁止重复看广告
+              if (this.getPendingDoubleAd()) {
+                this.doubleMessage = '广告奖励同步中，稍后自动到账';
+              } else {
+                this.doubleMessage = formatNetworkError(res, '双倍奖励未确认，未到账');
+              }
               if (this.network && typeof this.network.refreshProfile === 'function') {
                 this.network.refreshProfile(this.databus);
               }
             }
           }).catch(() => {
             this.doublePending = false;
-            this.doubleMessage = '双倍奖励确认异常，未到账';
+            this.doubleMessage = this.getPendingDoubleAd()
+              ? '广告奖励同步中，稍后自动到账'
+              : '双倍奖励确认异常，未到账';
           });
         }, () => {
           // 取消 / 预检失败：不标记已领取、不发奖（AdManager 已按原因 toast 提示）
@@ -2462,7 +2557,7 @@ export default class BattleScene {
         return;
       }
       if (this.uiHitboxes.nextBtn && pointInRect(x, y, this.uiHitboxes.nextBtn)) {
-        this.adManager.maybeShowInterstitial(this.level.id);
+        this.maybeTriggerInterstitialOnLeave();
         const nextId = this.level.id < LEVEL_CONFIGS.length ? this.level.id + 1 : this.level.id;
         this.onNextLevel(nextId);
         return;
@@ -2470,13 +2565,14 @@ export default class BattleScene {
       if (this.uiHitboxes.restartBtn && pointInRect(x, y, this.uiHitboxes.restartBtn)) {
         if (this.resultState === 'lose') this.reportLevelFailureOnce();
         if (this.isEndless) this.finalizeEndlessRun();
+        this.maybeTriggerInterstitialOnLeave();
         this.onNextLevel(this.level.id, { endless: this.isEndless });
         return;
       }
       if (this.uiHitboxes.homeBtn && pointInRect(x, y, this.uiHitboxes.homeBtn)) {
         if (this.resultState === 'lose') this.reportLevelFailureOnce();
         if (this.isEndless) this.finalizeEndlessRun();
-        if (this.resultState === 'win') this.adManager.maybeShowInterstitial(this.level.id);
+        this.maybeTriggerInterstitialOnLeave();
         this.onExitHome();
       }
       return;

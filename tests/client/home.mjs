@@ -178,13 +178,31 @@ await test('HomeScene online ad checkin: SSV intent payload -> server confirm ->
   assert.equal(db.save.lastCheckinDate, todayStr());
 });
 
-await test('HomeScene online ad checkin unconfirmed: no coins, no offline fallback, refresh + toast', async () => {
+await test('HomeScene online ad checkin unconfirmed: sync state blocks rewatch and late callback recovers', async () => {
   const db = new DataBus();
   db.save.lastCheckinDate = '';
   db.applyServerProfile({ coins: 800 });
   const calls = [];
   const net = makeNetwork('online', calls);
-  net.claimCheckin = async () => ({ ok: false, pending: true, timeout: true, code: 'AD_VERIFICATION_TIMEOUT', error: '广告奖励确认超时，请稍后重试' });
+  net.claimCheckin = async (databus) => {
+    databus.addPendingAdIntent({
+      type: 'checkin',
+      placement: 'daily_checkin_3x',
+      intentId: 'intent-h2',
+      winToken: '',
+      requestId: 'chk_h1',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 600000,
+    });
+    return { ok: false, pending: true, timeout: true, code: 'AD_VERIFICATION_TIMEOUT', error: '广告奖励确认超时，请稍后重试' };
+  };
+  let reconcileCalls = 0;
+  net.reconcilePendingAdIntents = async (databus) => {
+    reconcileCalls += 1;
+    databus.applyServerProfile({ coins: 1100, lastCheckinDate: todayStr(), checkinStreak: 1 });
+    databus.removePendingAdIntent('intent-h2');
+    return { ok: true, recovered: [{ intentId: 'intent-h2', placement: 'daily_checkin_3x', grantedCoins: 300 }], remaining: 0 };
+  };
   const adManager = makeAdManager();
   const scene = new HomeScene(db, net, adManager, audio, () => {}, () => {});
   scene.modal = 'daily';
@@ -198,8 +216,35 @@ await test('HomeScene online ad checkin unconfirmed: no coins, no offline fallba
   assert.equal(db.save.coins, 800, 'no server coins credited locally');
   assert.equal(db.save.offlineCoins, offlineBefore, 'no offline coins for unconfirmed ad reward');
   assert.equal(db.save.lastCheckinDate, '');
+  assert.ok(db.getPendingAdIntent('daily_checkin_3x'), 'pending intent is persisted for later reconciliation');
   assert.ok(calls.indexOf('refreshProfile') >= 0, 'profile refreshed after unconfirmed reward');
-  assert.ok(__wxMock.toasts.some((t) => String(t.title).indexOf('超时') >= 0));
+  assert.ok(__wxMock.toasts.some((t) => String(t.title).indexOf('同步中') >= 0));
+
+  // Next tap on the same button must not start another ad; it queries the pending intent instead.
+  scene.render(fakeCtx);
+  assert.ok(scene.hitboxes.dailyClaimAd, 'sync-state button remains visible');
+  const b2 = scene.hitboxes.dailyClaimAd;
+  scene.handleTap(b2.x + b2.w / 2, b2.y + b2.h / 2);
+  await sleep(10);
+  assert.equal(adManager.calls.length, 1, 'must not watch another ad while reward is syncing');
+  assert.equal(reconcileCalls, 1);
+  assert.equal(db.getPendingAdIntent('daily_checkin_3x'), null);
+  assert.equal(db.save.coins, 1100);
+  assert.ok(__wxMock.toasts.some((t) => String(t.title).indexOf('已到账') >= 0));
+});
+
+await test('HomeScene daily rewarded limit hides ad checkin entry even if the ad instance is ready', async () => {
+  const db = new DataBus();
+  db.save.lastCheckinDate = '';
+  const net = makeNetwork('online', []);
+  const adManager = makeAdManager();
+  adManager.isRewardedAvailable = () => true;
+  adManager.canOfferRewarded = () => false;
+  const scene = new HomeScene(db, net, adManager, audio, () => {}, () => {});
+  scene.modal = 'daily';
+  scene.render(fakeCtx);
+  assert.equal(scene.hitboxes.dailyClaimAd, null, 'ad entry is hidden once daily rewarded limit is reached');
+  assert.ok(scene.hitboxes.dailyClaim, 'normal checkin remains available');
 });
 
 await test('HomeScene online ad checkin cancel: resets state, no claim', async () => {
