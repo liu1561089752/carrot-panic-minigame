@@ -36,6 +36,7 @@ import Obstacle from '../entities/obstacle';
 import Enemy from '../entities/enemy';
 import Tower, { drawTowerSprite } from '../entities/tower';
 import { Projectile, VisualArc } from '../entities/projectile';
+import { formatNetworkError } from '../core/network';
 
 export default class BattleScene {
   constructor(levelId, databus, network, adManager, audio, onExitHome, onNextLevel, opts) {
@@ -183,15 +184,94 @@ export default class BattleScene {
     this.allObstaclesBonusGiven = false;
     this.endlessCoinsAwarded = 0;
     this.endlessRunToken = '';
+    this.endlessRunExpiresAt = 0;
     this.runObstaclesCleared = 0;
     this.runMysteryBoxesCleared = 0;
     this.rewardSummary = null;
     this.uiHitboxes = {};
 
-    if (this.isEndless && this.network && this.network.startEndlessRun) {
-      this.network.startEndlessRun(this.databus).then((tok) => {
-        this.endlessRunToken = tok || '';
-      });
+    // 联机关卡会话（开局向服务端申请 levelToken；离线/失败不影响单机开打）
+    this.levelToken = '';
+    this.levelSessionExpiresAt = 0;
+    this.levelStartError = '';
+    this.levelStartPromise = Promise.resolve(null);
+    this.levelCompleteRequestId = '';
+    this.levelCompletePromise = null;
+    this.completionState = 'idle'; // idle | pending | confirmed | local | failed
+    this.completionMessage = '';
+    this.completionRetryable = false;
+    this.winToken = '';
+    this.doublePending = false;
+    this.doubleClaimed = false;
+    this.doubleAwardedCoins = 0;
+    this.doubleMessage = '';
+
+    // 无尽联机：run token 就绪前不阻塞战斗，但波次上报/结算都会等待它
+    this.endlessStartState = 'none'; // none | pending | ready | failed
+    this.endlessStartError = '';
+    this.endlessStartPromise = Promise.resolve(null);
+    this.endlessReportQueue = Promise.resolve();
+    this.endlessConfirmedWave = 0;
+    this.endlessReportError = '';
+    this.endlessFinalizeState = null; // null | pending | confirmed | failed | offline
+    this.endlessFinalizeMessage = '';
+    this.failureReported = false;
+    this.endlessFinalizePromise = null;
+
+    if (!this.isEndless) {
+      if (this.network && typeof this.network.startLevel === 'function') {
+        this.levelStartPromise = Promise.resolve()
+          .then(() => this.network.startLevel(this.databus, this.level.id))
+          .then((res) => {
+            if (res && res.ok && res.levelToken) {
+              this.levelToken = res.levelToken;
+              this.levelSessionExpiresAt = Number(res.expiresAt) || 0;
+              this.levelStartError = '';
+            } else {
+              this.levelToken = '';
+              this.levelSessionExpiresAt = 0;
+              this.levelStartError = formatNetworkError(res, '联机开局失败');
+            }
+            return res;
+          })
+          .catch(() => {
+            this.levelToken = '';
+            this.levelStartError = '联机开局异常';
+            return null;
+          });
+      } else {
+        this.levelStartError = '当前版本不支持联机关卡';
+      }
+    } else {
+      this.endlessStartState = 'pending';
+      this.endlessStartPromise = Promise.resolve()
+        .then(() => {
+          if (!this.network || typeof this.network.startEndlessRun !== 'function') {
+            return { ok: false, code: 'UNSUPPORTED', error: '当前版本不支持联机无尽' };
+          }
+          return this.network.startEndlessRun(this.databus);
+        })
+        .then((res) => {
+          if (res && res.ok && res.runToken) {
+            this.endlessRunToken = res.runToken;
+            this.endlessRunExpiresAt = Number(res.expiresAt) || 0;
+            this.endlessStartState = 'ready';
+            this.endlessStartError = '';
+            this.particles.showBanner('联机无尽已就绪，冲榜！', 1.4);
+          } else {
+            this.endlessRunToken = '';
+            this.endlessStartState = 'failed';
+            this.endlessStartError = formatNetworkError(res, '未登录或离线，本局无尽不计入联机榜');
+            this.particles.showBanner('未连接联机榜：本局仅单机记录', 2.2);
+          }
+          return res || null;
+        })
+        .catch(() => {
+          this.endlessRunToken = '';
+          this.endlessStartState = 'failed';
+          this.endlessStartError = '联机初始化异常，本局无尽不计入联机榜';
+          return null;
+        });
     }
     this.particles.showBanner(this.isEndless ? '摸鱼周赛 · 无尽冲榜' : `${this.level.name}`, 1.8);
   }
@@ -379,6 +459,11 @@ export default class BattleScene {
       this.waveRunning = false;
       this.lastClearedWave = this.waveIndex;
 
+      if (this.isEndless) {
+        // 清波即上报服务端进度（串行排队；425 过快由 NetworkClient 按 retryAfterMs 重试一次）
+        this.queueEndlessProgress(this.waveIndex);
+      }
+
       if (!this.isEndless && this.waveIndex >= this.level.waves.length) {
         this.allWavesDone = true;
         this.waveState = 'completed';
@@ -399,6 +484,46 @@ export default class BattleScene {
         this.waveCooldown = 2.2;
       }
     }
+  }
+
+  /**
+   * 无尽波次进度上报：等待 run token 后就绪，按清除顺序串行提交。
+   * 服务端只认 lastWave + 1，因此一旦某波未确认，后续不再盲目跳波上报，
+   * 结算时只提交服务端已确认的波次。
+   */
+  queueEndlessProgress(wave) {
+    this.endlessReportQueue = this.endlessReportQueue.then(() => this.endlessStartPromise).then(() => {
+      if (!this.endlessRunToken) {
+        if (!this.endlessReportError) {
+          this.endlessReportError = this.endlessStartError || '未连接联机榜，本局无尽不计入联机榜';
+        }
+        return null;
+      }
+      if (this.endlessReportError) return null;
+      if (!this.network || typeof this.network.reportEndlessWave !== 'function') {
+        this.endlessReportError = '当前版本不支持波次进度上报';
+        return null;
+      }
+      const requestId = this.makeRequestIdSafe('wave');
+      return this.network.reportEndlessWave(this.databus, this.endlessRunToken, wave, requestId).then((res) => {
+        if (res && res.ok) {
+          this.endlessConfirmedWave = Math.max(this.endlessConfirmedWave, wave);
+        } else {
+          this.endlessReportError = formatNetworkError(res, `第 ${wave} 波进度上报失败`);
+        }
+        return res;
+      });
+    }).catch(() => {
+      if (!this.endlessReportError) this.endlessReportError = '波次进度上报异常';
+    });
+    return this.endlessReportQueue;
+  }
+
+  makeRequestIdSafe(prefix) {
+    if (this.network && typeof this.network.makeRequestId === 'function') {
+      return this.network.makeRequestId(prefix);
+    }
+    return `${prefix || 'req'}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   }
 
   startNextWave() {
@@ -845,51 +970,384 @@ export default class BattleScene {
     const goldenCarrot = this.carrot.hp >= this.carrot.maxHp;
     const allClear = obsLeft === 0;
     const stars = goldenCarrot ? 3 : (this.carrot.hp >= 5 ? 2 : 1);
+    this.winToken = '';
+    this.doubleClaimed = false;
+    this.doublePending = false;
+    this.doubleAwardedCoins = 0;
+    this.doubleMessage = '';
+    // 先挂起结算展示：在线必须等服务端 complete 确认后才展示/入账奖励，离线才走本地钱包
+    this.rewardSummary = {
+      stars,
+      goldenCarrot,
+      allClear,
+      rewardCoins: 0,
+      alreadyCleared: false,
+      firstClear: false,
+      pending: true,
+      source: 'pending',
+    };
+    this.completionState = 'pending';
+    this.completionMessage = '正在向服务器确认结算...';
+    this.completionRetryable = false;
+    this.levelCompleteRequestId = this.makeRequestIdSafe('lvl');
+    this.levelCompletePromise = this.submitLevelResult({ retry: false });
+  }
+
+  /** 等待开局 levelToken，但给结算展示设上限：网络一直卡住时按离线单机结算，避免模态框长期停在“确认中” */
+  waitForLevelStart() {
+    return new Promise((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        resolve(false);
+      }, 12000);
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(true);
+      };
+      Promise.resolve(this.levelStartPromise).then(finish, finish);
+    });
+  }
+
+  /**
+   * 关卡结算：
+   * - 有 levelToken 且在线会话可用 -> POST /api/level/complete（同 requestId 可重试），只在 ok 后应用服务端结果；
+   * - 从未拿到 levelToken（离线/未登录/开局失败）-> 单机钱包结算；
+   * - 已发出但失败/被拒绝 -> 不发奖，展示原因；瞬时失败可重试上报（复用同一 requestId）。
+   */
+  submitLevelResult(opts) {
+    const retry = Boolean(opts && opts.retry);
+    const summary = this.rewardSummary;
+    const levelId = this.level.id;
+    this.completionState = 'pending';
+    this.completionMessage = retry ? '正在重新提交结算...' : '正在向服务器确认结算...';
+    const relogin = retry && this.network && typeof this.network.ensureSession === 'function'
+      ? Promise.resolve(this.network.ensureSession(this.databus)).catch(() => false)
+      : Promise.resolve(true);
+    return relogin.then(() => this.waitForLevelStart()).then(() => {
+      if (this.winToken) return null;
+      const canSubmit = Boolean(
+        this.levelToken &&
+        this.network &&
+        typeof this.network.completeLevel === 'function' &&
+        typeof this.network.hasSession === 'function' &&
+        this.network.hasSession()
+      );
+
+      if (canSubmit) {
+        // 先用原始 requestId/levelToken 落一条待确认结算；网络中断或 App 被杀后可幂等重放，避免移动端弱网丢奖励/重复发奖。
+        if (typeof this.databus.addPendingSettlement === 'function') {
+          this.databus.addPendingSettlement({
+            type: 'level',
+            id: this.levelCompleteRequestId,
+            levelId,
+            levelToken: this.levelToken,
+            stars: summary.stars,
+            goldenCarrot: summary.goldenCarrot,
+            allClear: summary.allClear,
+            obstaclesCleared: this.runObstaclesCleared,
+            mysteryBoxesCleared: this.runMysteryBoxesCleared,
+            createdAt: Date.now(),
+            expiresAt: this.levelSessionExpiresAt || 0,
+          });
+        }
+        return this.network.completeLevel(this.databus, {
+          levelToken: this.levelToken,
+          levelId,
+          stars: summary.stars,
+          goldenCarrot: summary.goldenCarrot,
+          allClear: summary.allClear,
+          obstaclesCleared: this.runObstaclesCleared,
+          mysteryBoxesCleared: this.runMysteryBoxesCleared,
+          requestId: this.levelCompleteRequestId,
+        }).then((res) => {
+          if (res && res.ok) {
+            this.applyServerLevelResult(res);
+          } else {
+            this.applyLevelFailure(res);
+          }
+          return res;
+        });
+      }
+
+      if (retry) {
+        // 重试时无法连接：保持失败态并允许稍后重试，绝不改走离线钱包（避免服务端已入账时重复发币）
+        this.completionState = 'failed';
+        this.completionRetryable = true;
+        this.completionMessage = '暂时无法连接服务器，可稍后重试上报';
+        return null;
+      }
+
+      this.applyOfflineLevelResult();
+      return null;
+    }).catch(() => {
+      if (this.completionState === 'pending') {
+        this.completionState = 'failed';
+        this.completionRetryable = true;
+        this.rewardSummary.pending = false;
+        this.completionMessage = '结算请求异常，奖励尚未确认，请稍后重试上报';
+      }
+    });
+  }
+
+  applyServerLevelResult(res) {
+    const summary = this.rewardSummary;
+    const firstClear = res.firstClear === true;
+    const rewardCoins = (typeof res.rewardCoins === 'number' && Number.isFinite(res.rewardCoins))
+      ? Math.max(0, Math.floor(res.rewardCoins))
+      : 0;
+    summary.rewardCoins = rewardCoins;
+    summary.firstClear = firstClear;
+    summary.alreadyCleared = !firstClear;
+    summary.pending = false;
+    summary.source = 'server';
+    if (typeof res.stars === 'number' && Number.isFinite(res.stars)) {
+      summary.stars = Math.max(summary.stars, Math.min(3, Math.floor(res.stars)));
+    }
+    if (typeof res.goldenCarrot === 'boolean' && res.goldenCarrot) summary.goldenCarrot = true;
+    if (typeof res.allClear === 'boolean' && res.allClear) summary.allClear = true;
+    this.winToken = (typeof res.winToken === 'string' && res.winToken) ? res.winToken : '';
+    this.completionState = 'confirmed';
+    this.completionRetryable = false;
+    this.completionMessage = firstClear
+      ? '服务端已确认，奖励已到账'
+      : '重打关卡：服务端不发放金币奖励';
+    // 只记录关卡进度/统计，不发任何本地金币；余额以服务端 profile 为权威
+    if (res.user) this.databus.applyServerProfile(res.user);
+    this.databus.recordLevelWin(this.level.id, summary.stars, summary.goldenCarrot, summary.allClear, 0, { source: 'server' });
+    if (typeof this.databus.removePendingSettlement === 'function') {
+      this.databus.removePendingSettlement(this.levelCompleteRequestId);
+    }
+  }
+
+  applyLevelFailure(res) {
+    const summary = this.rewardSummary;
+    summary.rewardCoins = 0;
+    summary.firstClear = false;
+    summary.pending = false;
+    summary.source = 'server-rejected';
+    this.winToken = '';
+    this.completionState = 'failed';
+    const status = res && res.statusCode ? res.statusCode : 0;
+    const retryable = Boolean(
+      !res || res.timeout || res.offline ||
+      (status >= 500 && status < 600) ||
+      status === 401 ||
+      res.code === 'UNAUTHORIZED' ||
+      res.code === 'AUTH_EXPIRED' ||
+      res.code === 'SESSION_NOT_READY'
+    );
+    this.completionRetryable = retryable;
+    const msg = formatNetworkError(res, '联机结算失败');
+    let suffix = ',奖励未发放';
+    if (retryable) {
+      suffix = '，可重试上报';
+    } else if (msg.indexOf('未发放') >= 0 || msg.indexOf('未计入') >= 0 || msg.indexOf('无法') >= 0 || msg.indexOf('未上榜') >= 0) {
+      suffix = '';
+    }
+    this.completionMessage = `${msg}${suffix}`;
+    // 未获服务端确认：只记录本地关卡进度，不发金币
+    this.databus.recordLevelWin(this.level.id, summary.stars, summary.goldenCarrot, summary.allClear, 0, { source: 'server-failed' });
+    // 瞬时失败保留待同步队列；永久拒绝（凭证失效/数据不合法）丢弃，避免无限重试。
+    if (!retryable && typeof this.databus.removePendingSettlement === 'function') {
+      this.databus.removePendingSettlement(this.levelCompleteRequestId);
+    }
+  }
+
+  applyOfflineLevelResult() {
+    const summary = this.rewardSummary;
+    const stars = summary.stars;
+    const goldenCarrot = summary.goldenCarrot;
+    const allClear = summary.allClear;
     const prevStat = this.databus.save.levelStats[String(this.level.id)];
     const alreadyCleared = Boolean(prevStat && prevStat.cleared);
     const baseCoins = 120 + stars * 40 + (allClear ? 60 : 0);
     const rewardCoins = alreadyCleared ? Math.round(baseCoins * 0.5) : baseCoins;
-    this.rewardSummary = { stars, goldenCarrot, allClear, rewardCoins, alreadyCleared };
-    this.databus.recordLevelWin(this.level.id, stars, goldenCarrot, allClear, rewardCoins);
-    if (this.network) {
-      if (this.network.completeLevel) {
-        this.network.completeLevel(this.databus, {
-          levelId: this.level.id,
-          stars,
-          goldenCarrot,
-          allClear,
-          rewardCoins,
-          obstaclesCleared: this.runObstaclesCleared,
-          mysteryBoxesCleared: this.runMysteryBoxesCleared,
-        });
-      } else {
-        this.network.syncProgress(this.databus);
-      }
-    }
+    summary.rewardCoins = rewardCoins;
+    summary.alreadyCleared = alreadyCleared;
+    summary.firstClear = !alreadyCleared;
+    summary.pending = false;
+    summary.source = 'offline';
+    this.winToken = '';
+    this.completionState = 'local';
+    this.completionRetryable = false;
+    this.completionMessage = this.levelStartError
+      ? '联机未就绪，奖励存入离线钱包'
+      : '离线单机：奖励存入离线钱包，不计入联机';
+    // 离线/单机：奖励进入 offlineCoins 本地钱包，不上传服务器
+    this.databus.recordLevelWin(this.level.id, stars, goldenCarrot, allClear, rewardCoins, { source: 'offline' });
   }
 
   finalizeEndlessRun() {
-    if (!this.isEndless || this.endlessSubmitted) return;
+    if (!this.isEndless) return Promise.resolve(null);
+    if (this.endlessSubmitted) return this.endlessFinalizePromise || Promise.resolve(null);
     this.endlessSubmitted = true;
     const clearedWaves = this.lastClearedWave;
+    const finishRequestId = this.makeRequestIdSafe('end');
+    // 本地最佳记录（服务端 profile 回来后以服务端周榜数据为准合并）
     this.databus.recordEndlessWave(clearedWaves);
-    const totalEarned = clearedWaves * 25;
-    const deltaCoins = Math.max(0, totalEarned - this.endlessCoinsAwarded);
-    if (deltaCoins > 0) {
-      this.databus.addCoins(deltaCoins);
-      this.endlessCoinsAwarded += deltaCoins;
-    }
-    this.rewardSummary = { endlessWaves: clearedWaves, rewardCoins: totalEarned };
-    if (this.network) {
-      if (this.network.finishEndlessRun) {
-        this.network.finishEndlessRun(this.databus, clearedWaves, this.endlessRunToken, {
-          obstaclesCleared: this.runObstaclesCleared,
-          mysteryBoxesCleared: this.runMysteryBoxesCleared,
+    this.rewardSummary = {
+      endlessWaves: clearedWaves,
+      rewardCoins: 0,
+      pending: true,
+      source: 'pending',
+      serverConfirmed: false,
+    };
+    this.endlessFinalizeState = 'pending';
+    this.endlessFinalizeMessage = '正在提交无尽战绩...';
+
+    const runFinish = () => this.endlessReportQueue
+      .then(() => this.endlessStartPromise)
+      .then(() => {
+        const canSubmit = Boolean(
+          this.endlessRunToken &&
+          this.network &&
+          typeof this.network.finishEndlessRun === 'function' &&
+          typeof this.network.hasSession === 'function' &&
+          this.network.hasSession()
+        );
+        if (!canSubmit) {
+          // 无联机凭证（离线/未登录/开局失败）：单机钱包结算，不上榜
+          return this.applyOfflineEndlessResult(clearedWaves);
+        }
+        const submitWaves = this.endlessReportError ? Math.min(this.endlessConfirmedWave, clearedWaves) : clearedWaves;
+        const attemptFinish = (waveCount, retried) => {
+          const requestWaves = Math.max(0, Math.floor(Number(waveCount) || 0));
+          if (typeof this.databus.addPendingSettlement === 'function') {
+            this.databus.addPendingSettlement({
+              type: 'endless',
+              id: finishRequestId,
+              runToken: this.endlessRunToken,
+              waves: requestWaves,
+              obstaclesCleared: this.runObstaclesCleared,
+              mysteryBoxesCleared: this.runMysteryBoxesCleared,
+              createdAt: Date.now(),
+              expiresAt: this.endlessRunExpiresAt || 0,
+            });
+          }
+          return this.network.finishEndlessRun(this.databus, requestWaves, this.endlessRunToken, {
+            obstaclesCleared: this.runObstaclesCleared,
+            mysteryBoxesCleared: this.runMysteryBoxesCleared,
+          }, finishRequestId).then((res) => {
+            // One progress response may have been lost after the server already
+            // advanced. The server tells us its lastWave; align once and retry
+            // with the same requestId instead of losing the whole run.
+            if (res && !res.ok && res.code === 'ENDLESS_WAVES_MISMATCH' && !retried) {
+              const serverWave = Math.floor(Number(res.serverWave));
+              if (Number.isFinite(serverWave) && serverWave > requestWaves && serverWave <= clearedWaves) {
+                return attemptFinish(serverWave, true);
+              }
+            }
+            return { res, waveCount: requestWaves };
+          });
+        };
+        return attemptFinish(submitWaves, false).then(({ res, waveCount }) => {
+          if (res && res.ok) {
+            const coins = this.extractEndlessReward(res);
+            const deferred = Math.max(0, Math.floor(Number(res.deferredCoins) || 0));
+            this.endlessConfirmedWave = Math.max(this.endlessConfirmedWave, waveCount);
+            this.rewardSummary = {
+              endlessWaves: clearedWaves,
+              confirmedWaves: waveCount,
+              rewardCoins: coins,
+              deferredCoins: deferred,
+              pending: false,
+              source: 'server',
+              serverConfirmed: true,
+            };
+            this.endlessFinalizeState = 'confirmed';
+            this.endlessFinalizeMessage = deferred > 0
+              ? `本局已计入联机榜，${deferred} 金币将按日补发`
+              : '本局已计入联机榜并由服务端结算';
+            if (typeof this.databus.removePendingSettlement === 'function') {
+              this.databus.removePendingSettlement(finishRequestId);
+            }
+            return res;
+          }
+          // 联机结算未被服务端确认：不本地补币（服务端可能已入账），明确提示未上榜/未到账
+          this.rewardSummary = {
+            endlessWaves: clearedWaves,
+            confirmedWaves: waveCount,
+            rewardCoins: 0,
+            pending: false,
+            source: 'server-failed',
+            serverConfirmed: false,
+          };
+          this.endlessFinalizeState = 'failed';
+          this.endlessFinalizeMessage = formatNetworkError(res, '联机结算失败，本局未计入联机榜');
+          // 永久拒绝不保留队列；瞬时失败保留给下次登录幂等重放。
+          const retryable = !res || res.timeout || res.offline || res.pendingAuth ||
+            (res.statusCode >= 500 && res.statusCode < 600) ||
+            res.statusCode === 401 ||
+            res.code === 'UNAUTHORIZED' ||
+            res.code === 'AUTH_EXPIRED' || res.code === 'SESSION_NOT_READY';
+          if (!retryable && typeof this.databus.removePendingSettlement === 'function') {
+            this.databus.removePendingSettlement(finishRequestId);
+          }
+          return res;
         });
-      } else {
-        this.network.syncProgress(this.databus, { endlessRunToken: this.endlessRunToken });
-      }
+      })
+      .catch(() => {
+        this.rewardSummary = {
+          endlessWaves: clearedWaves,
+          rewardCoins: 0,
+          pending: false,
+          source: 'server-failed',
+          serverConfirmed: false,
+        };
+        this.endlessFinalizeState = 'failed';
+        this.endlessFinalizeMessage = '联机结算异常，本局未计入联机榜';
+        return null;
+      });
+
+    this.endlessFinalizePromise = runFinish();
+    return this.endlessFinalizePromise;
+  }
+
+  extractEndlessReward(res) {
+    if (!res || typeof res !== 'object') return 0;
+    if (typeof res.rewardCoins === 'number' && Number.isFinite(res.rewardCoins)) {
+      return Math.max(0, Math.floor(res.rewardCoins));
     }
+    if (typeof res.coinsAwarded === 'number' && Number.isFinite(res.coinsAwarded)) {
+      return Math.max(0, Math.floor(res.coinsAwarded));
+    }
+    if (res.reward && typeof res.reward.coins === 'number' && Number.isFinite(res.reward.coins)) {
+      return Math.max(0, Math.floor(res.reward.coins));
+    }
+    return 0;
+  }
+
+  applyOfflineEndlessResult(clearedWaves) {
+    const totalEarned = Math.max(0, Math.floor(clearedWaves)) * 25;
+    if (totalEarned > 0) this.databus.addOfflineCoins(totalEarned, 'offline_endless');
+    this.rewardSummary = {
+      endlessWaves: clearedWaves,
+      rewardCoins: totalEarned,
+      pending: false,
+      source: 'offline',
+      serverConfirmed: false,
+    };
+    this.endlessFinalizeState = 'offline';
+    this.endlessFinalizeMessage = this.endlessStartError
+      ? `${this.endlessStartError}；本局未计入联机榜，奖励存入离线钱包`
+      : '离线单机模式：本局未计入联机榜，奖励存入离线钱包';
+    return null;
+  }
+
+  /** 关卡失败只做统计；仅在玩家离开失败结算页时上报一次，复活后继续通关不误报。 */
+  reportLevelFailureOnce() {
+    if (this.isEndless || this.failureReported || !this.levelToken) return;
+    if (!this.network || typeof this.network.reportLevelFailure !== 'function' || !this.network.hasSession()) return;
+    this.failureReported = true;
+    Promise.resolve(this.network.reportLevelFailure(
+      this.databus,
+      this.levelToken,
+      this.makeRequestIdSafe('lvlf')
+    )).catch(() => {});
   }
 
   triggerLose() {
@@ -897,11 +1355,19 @@ export default class BattleScene {
     this.audio.play('ouch', 100);
     if (this.isEndless) {
       const clearedWaves = this.lastClearedWave;
-      const totalEarned = clearedWaves * 25;
-      this.rewardSummary = { endlessWaves: clearedWaves, rewardCoins: totalEarned };
+      this.rewardSummary = {
+        endlessWaves: clearedWaves,
+        rewardCoins: 0,
+        pending: true,
+        source: 'pending',
+        serverConfirmed: false,
+      };
       const canRevive = !this.adUsedThisRun && Boolean(this.adManager && this.adManager.isRewardedAvailable());
       if (!canRevive) {
         this.finalizeEndlessRun();
+      } else {
+        this.endlessFinalizeState = 'deferred';
+        this.endlessFinalizeMessage = `已清 ${clearedWaves} 波：复活可继续冲榜，离开则按当前波次结算`;
       }
     }
   }
@@ -1588,8 +2054,14 @@ export default class BattleScene {
     ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
 
     const isWin = this.resultState === 'win';
+    const summary = this.rewardSummary || { stars: 0, goldenCarrot: false, allClear: false, rewardCoins: 0 };
     const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
-    const showDbl = isWin && !this.doubleClaimed && hasAd;
+    const isEndlessLose = !isWin && this.isEndless;
+    const pendingWin = isWin && this.completionState === 'pending';
+    // 双倍按钮只在服务端确认首通（拿到 winToken）后展示；广告未就绪不显示假入口
+    const showDbl = isWin && this.completionState === 'confirmed' && summary.firstClear === true &&
+      Boolean(this.winToken) && !this.doubleClaimed && (this.doublePending || hasAd);
+    const showRetry = isWin && this.completionState === 'failed' && this.completionRetryable;
     const showRevive = !isWin && !this.adUsedThisRun && hasAd;
     const mw = Math.min(332, SCREEN_WIDTH - 28);
     const mh = isWin ? (showDbl ? 416 : 364) : (showRevive ? 332 : 272);
@@ -1598,8 +2070,8 @@ export default class BattleScene {
 
     drawCartoonCard(ctx, mx, my, mw, mh, { radius: 28, fill: PALETTE.CARD_CREAM, lip: 7, borderWidth: 3.5 });
     const titleText = isWin
-      ? (this.rewardSummary.goldenCarrot ? '金萝卜达成！' : '防守成功！')
-      : (this.isEndless ? `无尽战绩 ${this.rewardSummary.endlessWaves} 波！` : '萝卜被啃啦！');
+      ? (pendingWin ? '结算确认中...' : (summary.goldenCarrot ? '金萝卜达成！' : '防守成功！'))
+      : (this.isEndless ? `无尽战绩 ${summary.endlessWaves} 波！` : '萝卜被啃啦！');
     drawRibbonHeader(ctx, SCREEN_WIDTH / 2, my + 4, mw * 0.78, 44, titleText, isWin ? PALETTE.YELLOW : PALETTE.PEACH);
 
     drawCarrotCharacter(ctx, SCREEN_WIDTH / 2, my + 92, 34, {
@@ -1610,49 +2082,105 @@ export default class BattleScene {
 
     if (isWin) {
       for (let i = 0; i < 3; i++) {
-        drawStarIcon(ctx, SCREEN_WIDTH / 2 + (i - 1) * 42, my + 154, 16, i < this.rewardSummary.stars);
+        drawStarIcon(ctx, SCREEN_WIDTH / 2 + (i - 1) * 42, my + 154, 16, i < summary.stars);
       }
 
-      drawMiniCarrotIcon(ctx, SCREEN_WIDTH / 2 - 68, my + 196, 13, this.rewardSummary.goldenCarrot ? 'gold' : false);
+      drawMiniCarrotIcon(ctx, SCREEN_WIDTH / 2 - 68, my + 196, 13, summary.goldenCarrot ? 'gold' : false);
       ctx.font = `800 13px ${FONT_FAMILY}`;
       ctx.fillStyle = PALETTE.INK;
       ctx.textAlign = 'left';
-      ctx.fillText(this.rewardSummary.goldenCarrot ? '完美无伤金萝卜' : '通关心萝卜', SCREEN_WIDTH / 2 - 48, my + 196);
+      ctx.textBaseline = 'middle';
+      ctx.fillText(summary.goldenCarrot ? '完美无伤金萝卜' : '通关心萝卜', SCREEN_WIDTH / 2 - 48, my + 196);
 
+      // 奖励行：只有服务端确认（或离线单机钱包入账）后才显示到账金额
       drawCoinIcon(ctx, SCREEN_WIDTH / 2 - 74, my + 228, 9);
       ctx.textAlign = 'left';
-      ctx.fillStyle = '#059669';
-      ctx.font = `800 15px ${FONT_FAMILY}`;
-      const shownCoins = this.doubleClaimed ? this.rewardSummary.rewardCoins * 2 : this.rewardSummary.rewardCoins;
-      ctx.fillText(
-        `+${shownCoins} 萝卜币  ${this.rewardSummary.allClear ? '(道具全清!)' : ''}`,
-        SCREEN_WIDTH / 2 - 60,
-        my + 228
-      );
+      ctx.font = `800 14px ${FONT_FAMILY}`;
+      let coinLine = '';
+      let coinColor = '#059669';
+      if (this.completionState === 'pending') {
+        coinLine = '正在确认结算奖励...';
+        coinColor = '#D97706';
+      } else if (this.completionState === 'failed') {
+        coinLine = '+0 萝卜币（结算未确认）';
+        coinColor = '#DC2626';
+      } else if (summary.source === 'offline') {
+        coinLine = `+${summary.rewardCoins} 萝卜币（离线单机钱包）`;
+        coinColor = '#B45309';
+      } else if (summary.firstClear) {
+        const totalShown = summary.rewardCoins + (this.doubleClaimed ? this.doubleAwardedCoins : 0);
+        coinLine = `+${totalShown} 萝卜币${this.doubleClaimed ? '（含双倍已到账）' : ''}`;
+      } else {
+        coinLine = '重打关卡 · 不发放金币奖励';
+        coinColor = '#64748B';
+      }
+      ctx.fillStyle = coinColor;
+      ctx.fillText(coinLine, SCREEN_WIDTH / 2 - 60, my + 228);
 
-      // Rewarded Double Coins button (only when rewarded ad is integrated & ready)
+      // 结算/双倍状态说明
+      let statusMsg = '';
+      let statusColor = PALETTE.INK_SOFT;
+      if (this.completionState === 'pending') {
+        statusMsg = this.completionMessage || '正在向服务器确认结算...';
+        statusColor = '#D97706';
+      } else if (this.completionState === 'failed') {
+        statusMsg = this.completionMessage || '结算未确认，奖励未发放';
+        statusColor = '#DC2626';
+      } else if (this.doublePending) {
+        statusMsg = '正在确认广告双倍奖励...';
+        statusColor = '#D97706';
+      } else if (this.doubleMessage) {
+        statusMsg = this.doubleMessage;
+        statusColor = this.doubleClaimed ? '#059669' : '#DC2626';
+      } else if (this.completionMessage) {
+        statusMsg = this.completionMessage;
+        statusColor = summary.source === 'offline' ? '#B45309' : '#059669';
+      }
+      if (statusMsg) {
+        ctx.font = `700 10px ${FONT_FAMILY}`;
+        ctx.fillStyle = statusColor;
+        ctx.textAlign = 'center';
+        ctx.fillText(statusMsg.length > 27 ? `${statusMsg.slice(0, 26)}…` : statusMsg, SCREEN_WIDTH / 2, my + 247);
+      }
+
+      // 服务端确认首通后的双倍奖励入口（走 SSV intent，服务端确认后才标记已领取）
       if (showDbl) {
         const bDbl = { x: mx + 22, y: my + 258, w: mw - 44, h: 46 };
         this.uiHitboxes.doubleBtn = bDbl;
         drawJellyButton(ctx, bDbl.x, bDbl.y, bDbl.w, bDbl.h, {
           fill: PALETTE.MINT,
           icon: drawTvAdIcon,
-          label: `双倍领币 (+${this.rewardSummary.rewardCoins})`,
+          label: this.doublePending ? '正在确认双倍奖励...' : `双倍领币 (+${summary.rewardCoins})`,
           fontSize: 15,
+          disabled: this.doublePending,
         });
       }
 
-      const shareY = showDbl ? my + 310 : my + 258;
-      const shareBtn = { x: mx + 22, y: shareY, w: mw - 44, h: 34 };
-      this.uiHitboxes.shareBtn = shareBtn;
-      drawJellyButton(ctx, shareBtn.x, shareBtn.y, shareBtn.w, shareBtn.h, {
-        fill: PALETTE.YELLOW_SOFT,
-        label: '炫耀战绩给好友',
-        textColor: PALETTE.INK,
-        textStrokeWidth: 0,
-        fontSize: 12,
-        lip: 3,
-      });
+      const rowY = showDbl ? my + 310 : my + 258;
+      if (showRetry) {
+        const retryBtn = { x: mx + 22, y: rowY, w: mw - 44, h: 34 };
+        this.uiHitboxes.retryCompleteBtn = retryBtn;
+        drawJellyButton(ctx, retryBtn.x, retryBtn.y, retryBtn.w, retryBtn.h, {
+          fill: PALETTE.SKY_LIGHT,
+          icon: drawRefreshIcon,
+          label: '重试上报结算',
+          textColor: PALETTE.INK,
+          textStrokeWidth: 0,
+          fontSize: 12,
+          lip: 3,
+        });
+      } else {
+        const shareBtn = { x: mx + 22, y: rowY, w: mw - 44, h: 34 };
+        this.uiHitboxes.shareBtn = shareBtn;
+        drawJellyButton(ctx, shareBtn.x, shareBtn.y, shareBtn.w, shareBtn.h, {
+          fill: PALETTE.YELLOW_SOFT,
+          label: '炫耀战绩给好友',
+          textColor: PALETTE.INK,
+          textStrokeWidth: 0,
+          fontSize: 12,
+          lip: 3,
+        });
+      }
 
       const bHome = { x: mx + 18, y: my + mh - 64, w: (mw - 48) / 2, h: 46 };
       const bNext = { x: mx + 30 + (mw - 48) / 2, y: my + mh - 64, w: (mw - 48) / 2, h: 46 };
@@ -1674,14 +2202,42 @@ export default class BattleScene {
         fontSize: 15,
       });
     } else {
-      ctx.font = `700 13px ${FONT_FAMILY}`;
-      ctx.fillStyle = PALETTE.INK_SOFT;
-      ctx.textAlign = 'center';
-      ctx.fillText(
-        this.isEndless ? `本局已入榜！收获 +${this.rewardSummary.rewardCoins} 萝卜币` : '差一点点就守住了，再加几座塔试试！',
-        SCREEN_WIDTH / 2,
-        my + 162
-      );
+      if (isEndlessLose) {
+        let msg = '正在提交无尽战绩并确认奖励...';
+        let color = '#D97706';
+        if (this.endlessFinalizeState === 'confirmed') {
+          const deferred = Math.max(0, Math.floor(Number(summary.deferredCoins) || 0));
+          msg = `已上榜！本局奖励 +${summary.rewardCoins} 萝卜币` +
+            `${deferred > 0 ? `，另有 ${deferred} 将按日补发` : ''}（服务端确认）`;
+          color = '#059669';
+        } else if (this.endlessFinalizeState === 'failed') {
+          msg = `未能计入联机榜：${this.endlessFinalizeMessage || '联机结算失败'}`;
+          color = '#DC2626';
+        } else if (this.endlessFinalizeState === 'offline') {
+          msg = `离线单机：+${summary.rewardCoins} 萝卜币已存入离线钱包，未上榜`;
+          color = '#B45309';
+        } else if (this.endlessFinalizeState === 'deferred') {
+          msg = `已清 ${summary.endlessWaves} 波：复活可继续冲榜，离开则按当前波次结算`;
+          color = PALETTE.INK_SOFT;
+        } else if (this.endlessFinalizeState === 'pending') {
+          msg = '正在提交无尽战绩并确认奖励...';
+          color = '#D97706';
+        }
+        ctx.font = `700 11px ${FONT_FAMILY}`;
+        ctx.fillStyle = color;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        this.drawWrappedText(ctx, msg, SCREEN_WIDTH / 2, showRevive ? my + 150 : my + 146, mw - 34, 16);
+      } else {
+        ctx.font = `700 13px ${FONT_FAMILY}`;
+        ctx.fillStyle = PALETTE.INK_SOFT;
+        ctx.textAlign = 'center';
+        ctx.fillText(
+          '差一点点就守住了，再加几座塔试试！',
+          SCREEN_WIDTH / 2,
+          my + 162
+        );
+      }
 
       if (showRevive) {
         const bRevive = { x: mx + 26, y: my + 194, w: mw - 52, h: 46 };
@@ -1822,15 +2378,66 @@ export default class BattleScene {
     }
 
     if (this.resultState) {
-      if (this.uiHitboxes.doubleBtn && pointInRect(x, y, this.uiHitboxes.doubleBtn) && !this.doubleClaimed) {
-        this.adManager.showRewarded('win_double_coins', () => {
-          this.doubleClaimed = true;
-          this.databus.addCoins(this.rewardSummary.rewardCoins);
-          if (this.network && this.network.claimDoubleWinReward) {
-            this.network.claimDoubleWinReward(this.databus);
+      if (this.uiHitboxes.retryCompleteBtn && pointInRect(x, y, this.uiHitboxes.retryCompleteBtn) &&
+        this.completionState === 'failed' && this.completionRetryable) {
+        // 复用同一 levelToken + 同一 requestId 重试上报（服务端幂等）
+        this.submitLevelResult({ retry: true });
+        return;
+      }
+      if (this.uiHitboxes.doubleBtn && pointInRect(x, y, this.uiHitboxes.doubleBtn) && !this.doubleClaimed && !this.doublePending) {
+        if (this.completionState !== 'confirmed' || !this.winToken || !this.rewardSummary.firstClear) {
+          if (typeof wx !== 'undefined' && wx.showToast) {
+            wx.showToast({ title: '当前结算状态暂不可领取双倍奖励', icon: 'none', duration: 1400 });
           }
-          this.audio.play('coin', 50);
-        });
+          return;
+        }
+        // 双倍奖励走 SSV：AdManager 展示前已创建 intent 并设置透传；完播回调只给 adIntentId。
+        // 第四个参数把 winToken 交给 AdManager 预检，服务端 intent 必须与同一通关凭证绑定。
+        this.adManager.showRewarded('win_double_coins', (payload) => {
+          const adIntentId = payload && payload.adIntentId ? payload.adIntentId : '';
+          if (!adIntentId) {
+            this.doubleMessage = '缺少广告凭证，双倍奖励未发放';
+            return;
+          }
+          this.doublePending = true;
+          this.doubleMessage = '正在确认双倍奖励...';
+          const coinsBefore = this.databus.getServerCoins();
+          const requestId = this.makeRequestIdSafe('dbl');
+          Promise.resolve(this.network.claimDoubleWinReward(this.databus, {
+            winToken: this.winToken,
+            adIntentId,
+            requestId,
+          })).then((res) => {
+            this.doublePending = false;
+            if (res && res.ok) {
+              // 只有服务端确认（含 202 pending 轮询结束）后才标记已领取；余额由权威 profile 更新
+              // 服务端 /api/level/double 返回 bonusCoins（SSV 回调已入账金额）；兼容 rewardCoins 或余额差值兜底
+              let bonus = 0;
+              if (typeof res.bonusCoins === 'number' && Number.isFinite(res.bonusCoins)) {
+                bonus = Math.max(0, Math.floor(res.bonusCoins));
+              } else if (typeof res.rewardCoins === 'number' && Number.isFinite(res.rewardCoins)) {
+                bonus = Math.max(0, Math.floor(res.rewardCoins));
+              } else {
+                bonus = Math.max(0, this.databus.getServerCoins() - coinsBefore);
+              }
+              this.doubleAwardedCoins = bonus;
+              this.doubleClaimed = true;
+              this.doubleMessage = '双倍奖励已由服务端确认到账';
+              this.audio.play('coin', 50);
+            } else {
+              // 未确认：不标记 doubleClaimed、不在本地加币；刷新权威 profile 以防 SSV 已到账
+              this.doubleMessage = formatNetworkError(res, '双倍奖励未确认，未到账');
+              if (this.network && typeof this.network.refreshProfile === 'function') {
+                this.network.refreshProfile(this.databus);
+              }
+            }
+          }).catch(() => {
+            this.doublePending = false;
+            this.doubleMessage = '双倍奖励确认异常，未到账';
+          });
+        }, () => {
+          // 取消 / 预检失败：不标记已领取、不发奖（AdManager 已按原因 toast 提示）
+        }, { winToken: this.winToken });
         return;
       }
       if (this.uiHitboxes.reviveBtn && pointInRect(x, y, this.uiHitboxes.reviveBtn)) {
@@ -1861,11 +2468,13 @@ export default class BattleScene {
         return;
       }
       if (this.uiHitboxes.restartBtn && pointInRect(x, y, this.uiHitboxes.restartBtn)) {
+        if (this.resultState === 'lose') this.reportLevelFailureOnce();
         if (this.isEndless) this.finalizeEndlessRun();
         this.onNextLevel(this.level.id, { endless: this.isEndless });
         return;
       }
       if (this.uiHitboxes.homeBtn && pointInRect(x, y, this.uiHitboxes.homeBtn)) {
+        if (this.resultState === 'lose') this.reportLevelFailureOnce();
         if (this.isEndless) this.finalizeEndlessRun();
         if (this.resultState === 'win') this.adManager.maybeShowInterstitial(this.level.id);
         this.onExitHome();

@@ -64,13 +64,13 @@ export default class MapRenderer {
       this.pathCells.add(`${a[0]},${a[1]}`);
       this.pathCells.add(`${b[0]},${b[1]}`);
       if (portalsFrom.has(i)) continue;
-      const dc = Math.sign(b[0] - a[0]);
-      const dr = Math.sign(b[1] - a[1]);
-      let cc = a[0];
-      let rr = a[1];
-      while (cc !== b[0] || rr !== b[1]) {
-        cc += dc;
-        rr += dr;
+      // Step by the dominant axis so a malformed diagonal segment can never
+      // loop forever (the level validator rejects non-orthogonal segments).
+      const steps = Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1]));
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        const cc = Math.round(a[0] + (b[0] - a[0]) * t);
+        const rr = Math.round(a[1] + (b[1] - a[1]) * t);
         this.pathCells.add(`${cc},${rr}`);
       }
     }

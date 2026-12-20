@@ -1,0 +1,727 @@
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import './setup.mjs';
+
+const ROOT = `${path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../js')}${path.sep}`;
+const imp = (p) => import(pathToFileURL(ROOT + p).href + '?t=' + Date.now() + Math.random());
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const results = [];
+async function test(name, fn) {
+  try {
+    await fn();
+    results.push(['PASS', name]);
+    console.log('PASS', name);
+  } catch (e) {
+    results.push(['FAIL', name, e && e.stack ? e.stack : String(e)]);
+    console.log('FAIL', name, '\n', e && e.stack ? e.stack : e);
+  }
+}
+
+// ---------------- 1. ads config ----------------
+await test('ads.js develop config + validation', async () => {
+  const ads = await imp('config/ads.js');
+  const st = ads.AD_CONFIG_STATUS;
+  assert.equal(st.envVersion, 'develop');
+  assert.equal(st.configValid, true);
+  assert.equal(st.serverValid, true);
+  assert.equal(st.serverBaseUrl, 'http://127.0.0.1:3000');
+  assert.equal(st.adsValid, false);
+  assert.equal(st.loginEnabled, true);
+  assert.equal(st.adsEnabled, false);
+  assert.equal(ads.SERVER_BASE_URL, 'http://127.0.0.1:3000');
+  assert.equal(ads.AD_UNIT_IDS.REWARDED_VIDEO, 'adunit-placeholder-rewarded');
+
+  const rel = ads.evaluateAdConfig('release');
+  assert.equal(rel.configValid, false);
+  assert.equal(rel.serverBaseUrl, '');
+  assert.equal(rel.loginEnabled, false);
+  assert.equal(rel.adsEnabled, false);
+  assert.ok(rel.issues.includes('SERVER_URL_EMPTY'));
+  assert.ok(rel.issues.includes('AD_UNIT_REWARDED_INVALID'));
+  assert.ok(rel.issues.includes('AD_UNIT_INTERSTITIAL_INVALID'));
+
+  const trialHttp = ads.evaluateAdConfig('trial', {
+    serverBaseUrl: 'http://127.0.0.1:3000',
+    adUnitIds: { REWARDED_VIDEO: 'adunit-1234567890abcdef', INTERSTITIAL: 'adunit-abcdef1234567890' },
+  });
+  assert.equal(trialHttp.configValid, false);
+  assert.ok(trialHttp.issues.includes('SERVER_URL_HTTPS_REQUIRED'));
+
+  const okRel = ads.evaluateAdConfig('release', {
+    serverBaseUrl: 'https://api.carrot-panic.cn',
+    adUnitIds: { REWARDED_VIDEO: 'adunit-1234567890abcdef', INTERSTITIAL: 'adunit-abcdef1234567890' },
+  });
+  assert.equal(okRel.configValid, true);
+  assert.equal(okRel.adsEnabled, true);
+  assert.equal(okRel.adsValid, true);
+
+  const placeholder = ads.evaluateAdConfig('release', {
+    serverBaseUrl: 'https://example.com',
+    adUnitIds: { REWARDED_VIDEO: 'adunit-placeholder-rewarded', INTERSTITIAL: 'adunit-placeholder-interstitial' },
+  });
+  assert.equal(placeholder.configValid, false);
+  assert.ok(placeholder.issues.includes('SERVER_URL_PLACEHOLDER'));
+
+  const devHttpLan = ads.evaluateAdConfig('develop', { serverBaseUrl: 'http://10.0.0.5:3000' });
+  assert.equal(devHttpLan.configValid, false);
+  assert.ok(devHttpLan.issues.includes('SERVER_URL_INSECURE'));
+
+  const unknown = ads.evaluateAdConfig('');
+  assert.equal(unknown.configValid, false);
+  assert.equal(unknown.loginEnabled, false);
+  assert.equal(unknown.adsEnabled, false);
+});
+
+// ---------------- 2. databus ----------------
+await test('databus offline wallet separation + migration', async () => {
+  const mod = await imp('core/databus.js');
+  const def = mod.createDefaultSave();
+  assert.equal(def.coins, 0);
+  assert.equal(def.offlineCoins, 320);
+  assert.equal(def.version, 3);
+
+  const legacy = mod.migrateSave({ version: 2, coins: 888, nickname: '旧玩家', stats: { totalWins: 3 } });
+  assert.equal(legacy.coins, 0);
+  assert.equal(legacy.offlineCoins, 888);
+  assert.equal(legacy.nickname, '旧玩家');
+
+  const cur = mod.migrateSave({ version: 3, coins: 50, offlineCoins: 20 });
+  assert.equal(cur.coins, 50);
+  assert.equal(cur.offlineCoins, 20);
+
+  globalThis.__wxMock.reset();
+  const DataBus = mod.default;
+  const db = new DataBus();
+  assert.equal(db.getServerCoins(), 0);
+  assert.equal(db.getOfflineCoins(), 320);
+  assert.equal(db.getCoins(true), 0);
+  assert.equal(db.getCoins(false), 320);
+
+  db.applyServerProfile({ openId: 'wx_real_openid', coins: 500, nickname: '联机玩家' });
+  assert.equal(db.save.coins, 500);
+  assert.equal(db.save.offlineCoins, 320);
+
+  // Server's empty lastCheckinDate is authoritative for online state, so an
+  // offline-only checkin date must not lock today's online checkin forever.
+  db.save.lastCheckinDate = '2026-12-20';
+  db.applyServerProfile({ coins: 500, lastCheckinDate: '' });
+  assert.equal(db.save.lastCheckinDate, '');
+
+  db.addOfflineCoins(180, 'offline_level');
+  assert.equal(db.save.coins, 500);
+  assert.equal(db.save.offlineCoins, 500);
+
+  db.recordLevelWin(1, 3, true, true, 300, { source: 'offline' });
+  assert.equal(db.save.offlineCoins, 800);
+  assert.equal(db.save.coins, 500);
+  assert.equal(db.save.levelStats['1'].cleared, true);
+
+  db.recordLevelWin(2, 2, false, false, 200, { source: 'server' });
+  assert.equal(db.save.offlineCoins, 800);
+  assert.equal(db.save.coins, 500);
+
+  const beforeOffline = db.save.offlineCoins;
+  assert.equal(db.unlockOrEquipSkin('cool', 500), true);
+  assert.equal(db.save.offlineCoins, beforeOffline - 500);
+  assert.equal(db.save.coins, 500);
+
+  db.applyServerProfile({ coins: 123 });
+  assert.equal(db.save.coins, 123);
+  assert.equal(db.save.offlineCoins, beforeOffline - 500);
+
+  // ad daily counters roll over
+  assert.equal(db.getAdDailyCount('rewarded'), 0);
+  db.bumpAdDailyCount('rewarded');
+  db.bumpAdDailyCount('rewarded');
+  assert.equal(db.getAdDailyCount('rewarded'), 2);
+  assert.equal(db.getAdDailyCount('interstitial'), 0);
+});
+
+// ---------------- 3. network ----------------
+await test('network session state machine, retries, contract endpoints', async () => {
+  const netMod = await imp('core/network.js');
+  const NetworkClient = netMod.default;
+  const network = new NetworkClient();
+  const dbMod = await imp('core/databus.js');
+  const db = dbMod.default.prototype === undefined ? null : null; // placeholder
+  // fresh databus instance from module cache of previous test is a singleton; reuse its save via default export
+  const realDb = (await import(pathToFileURL(ROOT + 'core/databus.js').href)).default;
+  // instance already exists from previous test? calling new returns existing instance
+  const databus = new realDb();
+
+  network.sessionToken = '';
+  network.authState = 'initializing';
+  network.online = false;
+  network.lastWinToken = '';
+
+  // ---- 3.1 login: first /api/login -> 500, retry must call wx.login again with a NEW code, then succeed
+  const seen = [];
+  let loginCount = 0;
+  __wxMock.reset();
+  globalThis.wx.login = (opts) => {
+    loginCount += 1;
+    const code = `code-${loginCount}`;
+    seen.push({ type: 'login', code });
+    setTimeout(() => opts.success({ code }), 0);
+  };
+  globalThis.wx.request = (opts) => {
+    seen.push({ type: 'req', url: opts.url, method: opts.method, data: opts.data, header: opts.header, timeout: opts.timeout });
+    setTimeout(() => {
+      if (opts.url.endsWith('/api/config')) {
+        opts.success({ statusCode: 200, data: { ok: true, adPolicy: { dailyRewardedLimit: 20 } } });
+      } else if (opts.url.endsWith('/api/login')) {
+        if (opts.data.code === 'code-1') {
+          opts.success({ statusCode: 500, data: { ok: false, error: 'temporary' } });
+        } else {
+          opts.success({ statusCode: 200, data: { ok: true, token: 'tok-1', verified: true, user: { openId: 'wx_open_1', coins: 777, nickname: 'N' } } });
+        }
+      } else {
+        opts.success({ statusCode: 404, data: { ok: false, error: 'not found' } });
+      }
+    }, 0);
+  };
+
+  const p1 = network.ensureSession(databus);
+  const p2 = network.ensureSession(databus);
+  assert.equal(p1, p2, 'ensureSession must return the same in-flight promise');
+  const okLogin = await p1;
+  assert.equal(okLogin, true);
+  assert.equal(network.authState, 'authenticated');
+  assert.equal(network.sessionToken, 'tok-1');
+  assert.equal(network.online, true);
+  assert.equal(loginCount, 2, 'retry must call wx.login again');
+  const loginReqs = seen.filter((x) => x.type === 'req' && x.url.endsWith('/api/login'));
+  assert.equal(loginReqs.length, 2);
+  assert.equal(loginReqs[0].data.code, 'code-1');
+  assert.equal(loginReqs[1].data.code, 'code-2');
+  assert.equal(loginReqs[0].timeout, 6000);
+  assert.equal(databus.save.coins, 777);
+  assert.ok(databus.save.offlineCoins >= 0, 'offline wallet preserved');
+
+  // initSession goes through ensureSession (already authenticated -> true, no requests)
+  const beforeCount = seen.length;
+  assert.equal(await network.initSession(databus), true);
+  assert.equal(seen.length, beforeCount);
+
+  // ---- 3.2 authed business request carries bearer + business timeout 5000
+  let lastReq = null;
+  globalThis.wx.request = (opts) => {
+    lastReq = opts;
+    setTimeout(() => opts.success({ statusCode: 200, data: { ok: true, runToken: 'run-1', startedAt: 1, expiresAt: 2 } }), 0);
+  };
+  const runRes = await network.startEndlessRun(databus, 'rid-run');
+  assert.equal(runRes.ok, true);
+  assert.equal(runRes.runToken, 'run-1');
+  assert.equal(lastReq.header.Authorization, 'Bearer tok-1');
+  assert.equal(lastReq.timeout, 5000);
+  assert.ok(lastReq.url.endsWith('/api/endless/start'));
+
+  // ---- 3.3 startLevel / completeLevel with levelToken, no rewardCoins sent
+  const reqs = [];
+  globalThis.wx.request = (opts) => {
+    reqs.push({ url: opts.url, data: opts.data });
+    setTimeout(() => {
+      if (opts.url.endsWith('/api/level/start')) {
+        opts.success({ statusCode: 200, data: { ok: true, levelId: 1, levelToken: 'ltok-1', startedAt: 1, expiresAt: 2 } });
+      } else if (opts.url.endsWith('/api/level/complete')) {
+        opts.success({ statusCode: 200, data: { ok: true, firstClear: true, rewardCoins: 460, winToken: 'wtok-1', levelId: 1, stars: 3, goldenCarrot: true, allClear: true, user: { coins: 1237 } } });
+      } else {
+        opts.success({ statusCode: 404, data: { ok: false } });
+      }
+    }, 0);
+  };
+  const st = await network.startLevel(databus, 1, 'rid-lvls');
+  assert.equal(st.ok, true);
+  assert.equal(st.levelToken, 'ltok-1');
+  assert.equal(reqs[0].data.levelId, 1);
+  assert.equal(reqs[0].data.requestId, 'rid-lvls');
+  const comp = await network.completeLevel(databus, {
+    levelToken: st.levelToken, levelId: 1, stars: 3, goldenCarrot: true, allClear: true,
+    obstaclesCleared: 4, mysteryBoxesCleared: 1, rewardCoins: 999999, requestId: 'rid-lvlc',
+  });
+  assert.equal(comp.ok, true);
+  assert.equal(comp.firstClear, true);
+  assert.equal(comp.rewardCoins, 460);
+  assert.equal(network.lastWinToken, 'wtok-1');
+  assert.equal(databus.save.coins, 1237);
+  const compReq = reqs.find((r) => r.url.endsWith('/api/level/complete'));
+  assert.equal(compReq.data.levelToken, 'ltok-1');
+  assert.equal(compReq.data.requestId, 'rid-lvlc');
+  assert.equal('rewardCoins' in compReq.data, false, 'client must not send rewardCoins');
+  const noToken = await network.completeLevel(databus, { levelId: 1, stars: 3 });
+  assert.equal(noToken.ok, false);
+  assert.equal(noToken.code, 'LEVEL_TOKEN_REQUIRED');
+
+  // ---- 3.4 createAdIntent
+  const intentReqs = [];
+  globalThis.wx.request = (opts) => {
+    intentReqs.push({ url: opts.url, data: opts.data });
+    setTimeout(() => opts.success({ statusCode: 200, data: { ok: true, intentId: 'intent-1', placement: opts.data.placement, expiresAt: Date.now() + 600000, ssvRequired: true } }), 0);
+  };
+  const intent = await network.createAdIntent(databus, 'win_double_coins', 'wtok-1');
+  assert.equal(intent.ok, true);
+  assert.equal(intent.intentId, 'intent-1');
+  assert.equal(intentReqs[0].data.placement, 'win_double_coins');
+  assert.equal(intentReqs[0].data.winToken, 'wtok-1');
+  assert.ok(intentReqs[0].data.requestId);
+  assert.equal(intentReqs[0].url.endsWith('/api/ad/intent'), true);
+
+  // ---- 3.5 ad checkin: missing intent -> AD_INTENT_REQUIRED; pending 202 poll x2 then ok, same requestId
+  const badCheckin = await network.claimCheckin(databus, { withAd: true, requestId: 'rid-bad' });
+  assert.equal(badCheckin.ok, false);
+  assert.equal(badCheckin.code, 'AD_INTENT_REQUIRED');
+
+  const checkinReqs = [];
+  let checkinCalls = 0;
+  const t0 = Date.now();
+  globalThis.wx.request = (opts) => {
+    checkinCalls += 1;
+    checkinReqs.push({ url: opts.url, data: opts.data, t: Date.now() - t0, auth: opts.header.Authorization });
+    setTimeout(() => {
+      if (checkinCalls < 3) {
+        opts.success({ statusCode: 202, data: { ok: false, pending: true, code: 'AD_VERIFICATION_PENDING', retryAfterMs: 700 } });
+      } else {
+        opts.success({ statusCode: 200, data: { ok: true, coins: 300, streak: 2, user: { coins: 1537, checkinStreak: 2, lastCheckinDate: '2026-12-20' } } });
+      }
+    }, 0);
+  };
+  const chk = await network.claimCheckin(databus, { withAd: true, adIntentId: 'intent-1', requestId: 'rid-chk' });
+  assert.equal(chk.ok, true);
+  assert.equal(checkinCalls, 3);
+  assert.equal(checkinReqs[0].url.endsWith('/api/checkin'), true);
+  assert.equal(checkinReqs[0].data.withAd, true);
+  assert.equal(checkinReqs[0].data.adIntentId, 'intent-1');
+  for (const r of checkinReqs) assert.equal(r.data.requestId, 'rid-chk');
+  assert.ok(checkinReqs[1].t >= 700, 'poll interval around 800ms');
+  assert.equal(checkinReqs[0].auth, 'Bearer tok-1');
+  assert.equal(databus.save.coins, 1537);
+  const elapsed = Date.now() - t0;
+  console.log('  ad checkin poll elapsed ms:', elapsed);
+
+  // ---- 3.6 double reward: 202 then ok, same requestId, applies profile only on ok
+  const dblReqs = [];
+  let dblCalls = 0;
+  globalThis.wx.request = (opts) => {
+    dblCalls += 1;
+    dblReqs.push({ url: opts.url, data: opts.data });
+    setTimeout(() => {
+      if (dblCalls === 1) opts.success({ statusCode: 202, data: { ok: false, pending: true, code: 'AD_VERIFICATION_PENDING' } });
+      else opts.success({ statusCode: 200, data: { ok: true, rewardCoins: 460, user: { coins: 1997 } } });
+    }, 0);
+  };
+  const dbl = await network.claimDoubleWinReward(databus, { winToken: 'wtok-1', adIntentId: 'intent-2', requestId: 'rid-dbl' });
+  assert.equal(dbl.ok, true);
+  assert.equal(dblCalls, 2);
+  assert.equal(dblReqs[0].url.endsWith('/api/level/double'), true);
+  assert.equal(dblReqs[0].data.winToken, 'wtok-1');
+  assert.equal(dblReqs[0].data.adIntentId, 'intent-2');
+  for (const r of dblReqs) assert.equal(r.data.requestId, 'rid-dbl');
+  assert.equal(databus.save.coins, 1997);
+
+  const dblMissing = await network.claimDoubleWinReward(databus, { winToken: 'wtok-1' });
+  assert.equal(dblMissing.ok, false);
+  assert.equal(dblMissing.code, 'AD_INTENT_REQUIRED');
+
+  // ---- 3.7 ad pending timeout returns ok:false pending:true, does not apply profile
+  // shrink timeout for this check by patching Date.now? Skip full 15s; simulate single pending + offline state.
+  network.networkConnected = false;
+  globalThis.wx.request = (opts) => {
+    setTimeout(() => opts.fail({ errMsg: 'request:fail net::ERR_INTERNET_DISCONNECTED' }), 0);
+  };
+  // already in pending loop? first call fails offline -> not pending yet, returns offline ok:false
+  const offlineDouble = await network.claimDoubleWinReward(databus, { winToken: 'wtok-1', adIntentId: 'intent-3' });
+  assert.equal(offlineDouble.ok, false);
+  assert.equal(offlineDouble.offline, true);
+  assert.equal(network.authState, 'offline');
+  network.networkConnected = true;
+
+  // ---- 3.8 endless start while offline must fail with explicit reason (wait session), no silent token
+  const offlineStart = await network.startEndlessRun(databus, 'rid-off');
+  assert.equal(offlineStart.ok, false);
+  assert.equal(offlineStart.runToken, '');
+  assert.equal(offlineStart.offline, true);
+  assert.ok(offlineStart.error && offlineStart.error.length > 0);
+  assert.equal(network.hasSession(), false);
+
+  // ---- 3.9 network recover: ensureSession re-login -> authenticated; progress 425 retry; finish body
+  let loginN = 0;
+  __wxMock.reset();
+  globalThis.wx.login = (opts) => { loginN += 1; setTimeout(() => opts.success({ code: `recover-${loginN}` }), 0); };
+  const recReqs = [];
+  let waveCalls = 0;
+  globalThis.wx.request = (opts) => {
+    recReqs.push({ url: opts.url, data: opts.data, header: opts.header });
+    setTimeout(() => {
+      if (opts.url.endsWith('/api/config')) opts.success({ statusCode: 200, data: { ok: true } });
+      else if (opts.url.endsWith('/api/login')) opts.success({ statusCode: 200, data: { ok: true, token: 'tok-2', verified: true, user: { coins: 2000 } } });
+      else if (opts.url.endsWith('/api/endless/start')) opts.success({ statusCode: 200, data: { ok: true, runToken: 'run-2', startedAt: 1, expiresAt: 2 } });
+      else if (opts.url.endsWith('/api/endless/progress')) {
+        waveCalls += 1;
+        if (waveCalls === 1) opts.success({ statusCode: 425, data: { ok: false, code: 'TOO_FAST', error: 'too fast', retryAfterMs: 50 } });
+        else opts.success({ statusCode: 200, data: { ok: true, wave: opts.data.wave } });
+      } else if (opts.url.endsWith('/api/endless/finish')) {
+        opts.success({ statusCode: 200, data: { ok: true, rewardCoins: 125, user: { coins: 2125 } } });
+      } else if (opts.url.endsWith('/api/checkin')) {
+        // pending forever -> simulate offline interruption below
+        opts.fail({ errMsg: 'request:fail timeout' });
+      } else {
+        opts.success({ statusCode: 404, data: { ok: false } });
+      }
+    }, 0);
+  };
+  // network recovery handler
+  network.networkConnected = true;
+  network._boundNetworkChange({ isConnected: true });
+  // wait for in-flight re-login to complete
+  await sleep(60);
+  assert.equal(network.authState, 'authenticated', 'network recovery should re-authenticate');
+  assert.equal(network.sessionToken, 'tok-2');
+  const run2 = await network.startEndlessRun(databus);
+  assert.equal(run2.ok, true);
+  assert.equal(run2.runToken, 'run-2');
+  const prog = await network.reportEndlessWave(databus, 'run-2', 1, 'rid-wave-1');
+  assert.equal(prog.ok, true);
+  assert.equal(waveCalls, 2);
+  const waveReqs = recReqs.filter((r) => r.url.endsWith('/api/endless/progress'));
+  assert.equal(waveReqs.length, 2);
+  assert.equal(waveReqs[0].data.requestId, 'rid-wave-1');
+  assert.equal(waveReqs[1].data.requestId, 'rid-wave-1');
+  assert.equal(waveReqs[0].data.wave, 1);
+  assert.equal(waveReqs[1].data.wave, 1);
+  const fin = await network.finishEndlessRun(databus, 1, 'run-2', { obstaclesCleared: 9, mysteryBoxesCleared: 2 }, 'rid-fin');
+  assert.equal(fin.ok, true);
+  assert.equal(databus.save.coins, 2125);
+  const finReq = recReqs.find((r) => r.url.endsWith('/api/endless/finish'));
+  assert.equal(finReq.data.runToken, 'run-2');
+  assert.equal(finReq.data.waves, 1);
+  assert.equal(finReq.data.requestId, 'rid-fin');
+  assert.equal(finReq.data.obstaclesCleared, 9);
+  assert.equal(finReq.data.mysteryBoxesCleared, 2);
+
+  // ---- 3.9b alreadyClaimed (HTTP 200, ok:false) still syncs authoritative profile
+  globalThis.wx.request = (opts) => setTimeout(() => opts.success({
+    statusCode: 200,
+    data: { ok: false, alreadyClaimed: true, coins: 0, user: { coins: 2500, lastCheckinDate: '2026-12-20' } },
+  }), 0);
+  const already = await network.claimCheckin(databus, { withAd: false, requestId: 'rid-already' });
+  assert.equal(already.ok, false);
+  assert.equal(already.alreadyClaimed, true);
+  assert.equal(databus.save.coins, 2500, 'authoritative profile applied even on ok:false with user');
+
+  // ---- 3.10 request timeout (guard) and HTTP error shape
+  globalThis.wx.request = () => { /* never calls back */ };
+  const tStart = Date.now();
+  const timeoutRes = await network.request('GET', '/api/slow', undefined, { timeoutMs: 1000 });
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.timeout, true);
+  assert.equal(timeoutRes.code, 'TIMEOUT');
+  assert.ok(Date.now() - tStart >= 1000);
+  globalThis.wx.request = (opts) => setTimeout(() => opts.success({ statusCode: 400, data: { ok: false, code: 'AD_PROOF_REQUIRED', error: 'ad proof required' } }), 0);
+  const httpErr = await network.request('POST', '/api/checkin', {}, { auth: true });
+  assert.equal(httpErr.ok, false);
+  assert.equal(httpErr.httpError, true);
+  assert.equal(httpErr.statusCode, 400);
+  assert.equal(httpErr.code, 'AD_PROOF_REQUIRED');
+  assert.equal(httpErr.error, 'ad proof required');
+});
+
+// ---------------- 3.11 pending settlement recovery ----------------
+await test('pending settlements replay with original requestId and survive until confirmed', async () => {
+  __wxMock.reset();
+  const pendingNetMod = await imp('core/network.js');
+  const pendingDbMod = await imp('core/databus.js');
+  const pendingNetwork = new pendingNetMod.default();
+  const pendingDatabus = new pendingDbMod.default();
+  pendingNetwork.sessionToken = 'tok-pending';
+  pendingNetwork.authState = 'authenticated';
+  pendingNetwork.online = true;
+  const databus = pendingDatabus;
+  const network = pendingNetwork;
+  databus.save.pendingSettlements = [];
+  databus.addPendingSettlement({
+    type: 'level', id: 'pend-level-1', levelId: 1, levelToken: 'pend-ltok',
+    stars: 3, goldenCarrot: true, allClear: true, obstaclesCleared: 2, mysteryBoxesCleared: 1,
+    createdAt: Date.now(), expiresAt: Date.now() + 600000,
+  });
+  databus.addPendingSettlement({
+    type: 'endless', id: 'pend-endless-1', runToken: 'pend-run-1', waves: 7,
+    createdAt: Date.now(), expiresAt: Date.now() + 600000,
+  });
+  assert.equal(databus.getPendingSettlements().length, 2);
+
+  const replayReqs = [];
+  globalThis.wx.request = (opts) => {
+    replayReqs.push({ url: opts.url, data: opts.data, auth: opts.header.Authorization });
+    setTimeout(() => {
+      if (opts.url.endsWith('/api/level/complete')) {
+        opts.success({ statusCode: 200, data: { ok: true, firstClear: true, rewardCoins: 460, winToken: 'old-win-token', levelId: 1, stars: 3, goldenCarrot: true, allClear: true, user: { coins: 1234 } } });
+      } else if (opts.url.endsWith('/api/endless/finish')) {
+        opts.success({ statusCode: 200, data: { ok: true, waves: 7, rewardCoins: 175, user: { coins: 1409 } } });
+      } else {
+        opts.success({ statusCode: 404, data: { ok: false } });
+      }
+    }, 0);
+  };
+  const lastWinTokenBefore = network.lastWinToken;
+  const flushed = await network.flushPendingSettlements(databus);
+  assert.equal(flushed.ok, true);
+  assert.equal(flushed.flushed, 2);
+  assert.equal(flushed.remaining, 0);
+  assert.equal(databus.getPendingSettlements().length, 0);
+  assert.equal(replayReqs[0].data.requestId, 'pend-level-1');
+  assert.equal(replayReqs[0].data.levelToken, 'pend-ltok');
+  assert.equal(replayReqs[0].auth, `Bearer ${network.sessionToken}`);
+  assert.equal(replayReqs[1].data.requestId, 'pend-endless-1');
+  assert.equal(replayReqs[1].data.runToken, 'pend-run-1');
+  assert.equal(replayReqs[1].data.waves, 7);
+  assert.equal(databus.save.coins, 1409);
+  assert.equal(network.lastWinToken, lastWinTokenBefore, 'recovery must not hijack current winToken');
+
+  // A transient failure keeps the pending entry for a later run.
+  databus.addPendingSettlement({
+    type: 'level', id: 'pend-level-2', levelId: 2, levelToken: 'pend-ltok-2',
+    stars: 2, goldenCarrot: false, allClear: false, createdAt: Date.now(), expiresAt: 0,
+  });
+  globalThis.wx.request = (opts) => setTimeout(() => opts.fail({ errMsg: 'request:fail timeout' }), 0);
+  const transient = await network.flushPendingSettlements(databus);
+  assert.equal(transient.ok, false);
+  assert.equal(transient.remaining, 1, 'transient failure must preserve pending queue');
+
+  // Expired session (401) is also retryable after re-login: keep the queue.
+  globalThis.wx.request = (opts) => setTimeout(() => opts.success({
+    statusCode: 401,
+    data: { ok: false, code: 'UNAUTHORIZED', error: 'unauthorized' },
+  }), 0);
+  const authExpired = await network.flushPendingSettlements(databus);
+  assert.equal(authExpired.ok, false);
+  assert.equal(databus.getPendingSettlements().length, 1, '401/AUTH_EXPIRED must not discard pending settlement');
+  assert.equal(network.hasSession(), false);
+
+  // The next flush attempts one fresh login and then replays the same pending op.
+  __wxMock.reset();
+  let reloginCount = 0;
+  globalThis.wx.login = (opts) => { reloginCount += 1; setTimeout(() => opts.success({ code: `relogin-${reloginCount}` }), 0); };
+  globalThis.wx.request = (opts) => {
+    setTimeout(() => {
+      if (opts.url.endsWith('/api/config')) opts.success({ statusCode: 200, data: { ok: true } });
+      else if (opts.url.endsWith('/api/login')) opts.success({ statusCode: 200, data: { ok: true, token: 'tok-relogin', verified: true, user: { coins: 1500 } } });
+      else if (opts.url.endsWith('/api/level/complete')) opts.success({ statusCode: 200, data: { ok: true, firstClear: true, rewardCoins: 200, winToken: 'wt-relogin', levelId: 2, stars: 2, goldenCarrot: false, allClear: false, user: { coins: 1700 } } });
+      else opts.success({ statusCode: 404, data: { ok: false } });
+    }, 0);
+  };
+  const recovered = await network.flushPendingSettlements(databus);
+  assert.equal(reloginCount, 1, 'flush must attempt a fresh login when the session expired');
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.flushed, 1);
+  assert.equal(databus.getPendingSettlements().length, 0);
+  assert.equal(network.hasSession(), true);
+  assert.equal(databus.save.coins, 1700);
+});
+
+// ---------------- 4. AdManager ----------------
+await test('AdManager SSV precheck, callbacks, caps, single instances', async () => {
+  __wxMock.reset();
+  const netMod = await import(pathToFileURL(ROOT + 'core/network.js').href);
+  const dbMod = await import(pathToFileURL(ROOT + 'core/databus.js').href);
+  const adMod = await import(pathToFileURL(ROOT + 'core/adManager.js').href);
+  const DataBus = dbMod.default;
+  const AdManager = adMod.default;
+  const databus = new DataBus();
+
+  // fake network injected (avoid clobbering singleton real network)
+  const calls = [];
+  const fakeNetwork = {
+    remotePolicy: { dailyRewardedLimit: 20, dailyInterstitialLimit: 3, interstitialRewardedSuppressSec: 0, interstitialCooldownSec: 0, minLevelForInterstitial: 2, newUserProtectHours: 0 },
+    createAdIntent(netDb, placement) {
+      calls.push({ type: 'intent', placement });
+      return Promise.resolve({ ok: true, intentId: 'intent-xyz', placement });
+    },
+    reportAdEvent(openId, placement, outcome) { calls.push({ type: 'telemetry', placement, outcome }); },
+  };
+  const audio = { pauseBgm() {}, resumeBgm() {} };
+  const adConfig = { configValid: true, adsEnabled: true };
+  const adUnits = { REWARDED_VIDEO: 'adunit-1234567890abcdef', INTERSTITIAL: 'adunit-abcdef1234567890' };
+  const adm = new AdManager(databus, fakeNetwork, audio, { adUnitIds: adUnits, configStatus: adConfig, rewardedCloseGuardMs: 55 });
+
+  await sleep(10);
+  assert.equal(__wxMock.rewardedAds.length, 1);
+  assert.equal(__wxMock.interstitialAds.length, 1);
+  const rewarded = __wxMock.rewardedAds[0];
+  const interstitial = __wxMock.interstitialAds[0];
+  assert.equal(adm.isRewardedAvailable(), true);
+  assert.equal(adm.isInterstitialAvailable(), true);
+
+  // 4.0 new-user protection: no interstitial during the first policy window
+  databus.save.createdAt = Date.now();
+  fakeNetwork.remotePolicy.newUserProtectHours = 24;
+  adm.levelsCompletedSinceAd = 1;
+  const newUserShowBefore = interstitial.showCalls;
+  adm.maybeShowInterstitial(2);
+  assert.equal(interstitial.showCalls, newUserShowBefore, 'new users must not see interstitial during protection window');
+  fakeNetwork.remotePolicy.newUserProtectHours = 0;
+  adm.levelsCompletedSinceAd = 0;
+
+  // 4.1 SSV placement: intent -> setServerSideVerificationData before show -> close -> payload only
+  let rewardPayload = null;
+  let cancelReason = null;
+  adm.showRewarded('daily_checkin_3x', (p) => { rewardPayload = p; }, (r) => { cancelReason = r; });
+  await sleep(10);
+  assert.deepEqual(rewarded.ssVData, {
+    userId: databus.save.openId,
+    rewardItem: 'daily_checkin_3x',
+    rewardAmount: 1,
+    customData: 'intent-xyz',
+  });
+  assert.equal(rewarded.showCalls, 1);
+  const coinsBefore = databus.save.coins;
+  const offlineBefore = databus.save.offlineCoins;
+  // re-entrancy guard while showing
+  let busyReason = null;
+  adm.showRewarded('battle_revive', () => {}, (r) => { busyReason = r; });
+  assert.equal(busyReason, 'BUSY');
+  rewarded.emitClose({ isEnded: true });
+  assert.deepEqual(rewardPayload, { adIntentId: 'intent-xyz', placement: 'daily_checkin_3x' });
+  assert.equal(databus.save.coins, coinsBefore, 'AdManager must not grant coins');
+  assert.equal(databus.save.offlineCoins, offlineBefore, 'AdManager must not grant offline coins');
+  assert.equal(databus.save.totalAdsWatched, 1);
+
+  // wait reload after 350ms
+  await sleep(400);
+  assert.equal(adm.isRewardedAvailable(), true);
+
+  // 4.1b double 奖励位必须把 winToken 传给 intent 预检，服务端才能绑定同一通关凭证
+  calls.length = 0;
+  fakeNetwork.createAdIntent = (dbArg, placement, winToken) => {
+    calls.push({ type: 'intent', placement, winToken });
+    return Promise.resolve({ ok: true, intentId: 'intent-double', placement, ssvRequired: true });
+  };
+  let doublePayload = null;
+  adm.showRewarded('win_double_coins', (p) => { doublePayload = p; }, () => {}, { winToken: 'wt-bind-1' });
+  await sleep(10);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].placement, 'win_double_coins');
+  assert.equal(calls[0].winToken, 'wt-bind-1', 'AdManager must pass winToken into ad intent precheck');
+  assert.equal(rewarded.ssVData.customData, 'intent-double');
+  assert.equal(rewarded.ssVData.rewardItem, 'win_double_coins');
+  rewarded.emitClose({ isEnded: true });
+  assert.deepEqual(doublePayload, { adIntentId: 'intent-double', placement: 'win_double_coins' });
+  await sleep(400);
+  assert.equal(adm.isRewardedAvailable(), true);
+
+  // 4.2 intent failure -> cancel, no show
+  calls.length = 0;
+  fakeNetwork.createAdIntent = () => Promise.resolve({ ok: false, code: 'OFFLINE', error: '离线' });
+  const showCallsBefore = rewarded.showCalls;
+  let intentFailReason = null;
+  adm.showRewarded('daily_checkin_3x', () => {}, (r) => { intentFailReason = r; });
+  await sleep(20);
+  assert.equal(intentFailReason, 'INTENT_FAILED');
+  assert.equal(rewarded.showCalls, showCallsBefore);
+  assert.equal(adm.isRewardedAvailable(), true, 'failed intent keeps rewarded ad ready');
+  assert.ok(__wxMock.toasts.length > 0);
+
+  // 4.3 SSV capability missing -> cancel
+  const savedSsv = rewarded.setServerSideVerificationData;
+  delete rewarded.setServerSideVerificationData;
+  let ssvMissingReason = null;
+  adm.showRewarded('win_double_coins', () => {}, (r) => { ssvMissingReason = r; });
+  assert.equal(ssvMissingReason, 'SSV_UNSUPPORTED');
+  assert.equal(rewarded.showCalls, showCallsBefore);
+  rewarded.setServerSideVerificationData = savedSsv;
+
+  // 4.4 non-SSV placement: clears custom data, callback has empty adIntentId; skipped -> cancel
+  let revivePayload = null;
+  adm.showRewarded('battle_revive', (p) => { revivePayload = p; }, () => {});
+  await sleep(10);
+  assert.equal(rewarded.ssVData.customData, '');
+  assert.equal(rewarded.ssVData.rewardAmount, 0);
+  assert.equal(rewarded.showCalls, showCallsBefore + 1);
+  rewarded.emitClose({ isEnded: true });
+  assert.deepEqual(revivePayload, { adIntentId: '', placement: 'battle_revive' });
+  await sleep(400);
+  assert.equal(adm.isRewardedAvailable(), true);
+
+  let skipReason = null;
+  let skipReward = false;
+  adm.showRewarded('battle_revive', () => { skipReward = true; }, (r) => { skipReason = r; });
+  await sleep(10);
+  rewarded.emitClose({ isEnded: false });
+  assert.equal(skipReason, 'SKIPPED');
+  assert.equal(skipReward, false);
+  await sleep(400);
+
+  // 4.5 rewarded close watchdog: if WeChat resolves show() but never fires onClose,
+  // the state machine must recover instead of staying BUSY forever.
+  await sleep(360);
+  let timeoutReason = null;
+  let timeoutReward = false;
+  adm.showRewarded('battle_revive', () => { timeoutReward = true; }, (r) => { timeoutReason = r; });
+  await sleep(10);
+  assert.equal(timeoutReward, false);
+  await sleep(430);
+  assert.equal(timeoutReason, 'CLOSE_TIMEOUT');
+  assert.equal(timeoutReward, false);
+  assert.equal(adm.isShowingAd, false);
+  assert.equal(adm.isRewardedAvailable(), true);
+
+  // 4.5b show() itself never settles: the pre-show guard must still recover.
+  const realShow = rewarded.show;
+  rewarded.show = () => { rewarded.showCalls += 1; return new Promise(() => {}); };
+  let stuckReason = null;
+  let stuckReward = false;
+  adm.showRewarded('battle_revive', () => { stuckReward = true; }, (r) => { stuckReason = r; });
+  assert.equal(adm.isShowingAd, true, 'show() pending state must be BUSY immediately');
+  await sleep(20);
+  assert.equal(stuckReason, null);
+  await sleep(420);
+  assert.equal(stuckReason, 'CLOSE_TIMEOUT');
+  assert.equal(stuckReward, false);
+  assert.equal(adm.isShowingAd, false);
+  assert.equal(adm.isRewardedAvailable(), true);
+  rewarded.show = realShow;
+
+  // 4.6 daily rewarded limit
+  fakeNetwork.remotePolicy = Object.assign({}, fakeNetwork.remotePolicy, { dailyRewardedLimit: 1 });
+  let limitReason = null;
+  adm.showRewarded('battle_revive', () => {}, (r) => { limitReason = r; });
+  assert.equal(limitReason, 'DAILY_LIMIT');
+  fakeNetwork.remotePolicy = Object.assign({}, fakeNetwork.remotePolicy, { dailyRewardedLimit: 20 });
+
+  // 4.6 interstitial: single instance, daily cap, close reloads same instance
+  // make sure ad ready
+  await sleep(20);
+  const intShowBefore = interstitial.showCalls;
+  adm.maybeShowInterstitial(2);
+  adm.maybeShowInterstitial(2);
+  await sleep(10);
+  assert.equal(interstitial.showCalls, intShowBefore + 1, 'shown once for first eligible call');
+  interstitial.emitClose({});
+  await sleep(20);
+  adm.maybeShowInterstitial(2);
+  adm.maybeShowInterstitial(2);
+  await sleep(10);
+  assert.equal(interstitial.showCalls, intShowBefore + 2);
+  interstitial.emitClose({});
+  await sleep(20);
+  adm.maybeShowInterstitial(2);
+  adm.maybeShowInterstitial(2);
+  await sleep(10);
+  assert.equal(interstitial.showCalls, intShowBefore + 3);
+  interstitial.emitClose({});
+  await sleep(20);
+  adm.maybeShowInterstitial(2);
+  adm.maybeShowInterstitial(2);
+  await sleep(10);
+  assert.equal(interstitial.showCalls, intShowBefore + 3, 'daily interstitial cap reached');
+  assert.equal(__wxMock.interstitialAds.length, 1, 'must not create duplicate interstitial instances');
+  assert.equal(__wxMock.rewardedAds.length, 1, 'must not create duplicate rewarded instances');
+});
+
+const failed = results.filter((r) => r[0] === 'FAIL');
+console.log(`\n=== ${results.length - failed.length}/${results.length} passed ===`);
+if (failed.length) {
+  for (const f of failed) console.log('FAILED:', f[1], '\n', f[2]);
+  process.exit(1);
+}

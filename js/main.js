@@ -23,11 +23,39 @@ export default class Main {
     this.aniId = 0;
     this.boundLoop = this.loop.bind(this);
 
-    this.network.initSession(this.databus);
+    // 启动不等待登录：单机立刻可玩；ensureSession 内部单例去重，完成后可刷新联机数据
+    this.network.initSession(this.databus).then((ok) => {
+      if (ok) this.onSessionReady();
+    }).catch(() => {});
     this.showHome();
     this.bindInput();
     this.bindLifecycle();
     this.loop();
+  }
+
+  /** 登录成功/网络恢复后的轻量刷新（不阻塞任何场景） */
+  onSessionReady() {
+    if (!this.network) return;
+    // 先按原始 requestId 重放上次未确认的结算，再刷新榜单；失败保留队列下次再试。
+    if (typeof this.network.flushPendingSettlements === 'function') {
+      this.network.flushPendingSettlements(this.databus).then((res) => {
+        if (res && res.flushed > 0 && typeof this.network.fetchLeaderboard === 'function') {
+          this.network.fetchLeaderboard(this.databus, this.network.leaderboardTab || 'weekly');
+        }
+      }).catch(() => {});
+    }
+    if (typeof this.network.fetchLeaderboard === 'function') {
+      this.network.fetchLeaderboard(this.databus, this.network.leaderboardTab || 'weekly');
+    }
+  }
+
+  /** 未登录/离线/失败时尝试恢复会话；ensureSession 自身保证单例，不会并发重复登录 */
+  tryResumeSession() {
+    if (!this.network || typeof this.network.ensureSession !== 'function') return;
+    if (typeof this.network.isOnlineSession === 'function' && this.network.isOnlineSession()) return;
+    this.network.ensureSession(this.databus).then((ok) => {
+      if (ok) this.onSessionReady();
+    }).catch(() => {});
   }
 
   showHome() {
@@ -50,7 +78,8 @@ export default class Main {
       this.adManager,
       this.audio,
       () => this.showHome(),
-      (levelId) => this.startBattle(levelId)
+      (levelId) => this.startBattle(levelId),
+      this.network
     );
   }
 
@@ -118,6 +147,22 @@ export default class Main {
         if (this.adManager && this.adManager.onForeground) {
           this.adManager.onForeground();
         }
+        // 回到前台：在线会话则刷新权威资料；否则尝试恢复登录（登录失败不阻止单机）
+        if (this.network) {
+          if (typeof this.network.isOnlineSession === 'function' && this.network.isOnlineSession()) {
+            if (typeof this.network.refreshProfile === 'function') {
+              this.network.refreshProfile(this.databus).catch(() => {});
+            }
+          } else {
+            this.tryResumeSession();
+          }
+        }
+      });
+    }
+    // 网络恢复：重新走 ensureSession（登录/资料刷新），失败保持离线单机可玩
+    if (wx.onNetworkStatusChange) {
+      wx.onNetworkStatusChange((res) => {
+        if (res && res.isConnected) this.tryResumeSession();
       });
     }
     if (wx.onAudioInterruptionBegin) {

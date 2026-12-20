@@ -32,6 +32,7 @@ import {
 } from '../ui/icons';
 import { drawCarrotCharacter } from '../entities/carrot';
 import { drawTowerSprite } from '../entities/tower';
+import { formatNetworkError, isLocalWalletFailure } from '../core/network';
 
 const HERO_QUIPS = [
   '别慌，稳住！',
@@ -87,6 +88,51 @@ export default class HomeScene {
     this.leaderboardTab = 'weekly'; // 'weekly' | 'permanent'
     this.claimingCheckin = false;
     this.hitboxes = {};
+    this.lastToastAt = 0;
+  }
+
+  /** 在线会话才使用服务端钱包（save.coins）；离线/未登录使用离线单机钱包（offlineCoins） */
+  isOnlineMode() {
+    return Boolean(this.network && typeof this.network.isOnlineSession === 'function' && this.network.isOnlineSession());
+  }
+
+  /** 正在登录/重试：此时既不应当作在线，也不要提前写入离线签到日期。 */
+  isAuthPending() {
+    const state = this.network && this.network.authState;
+    return state === 'initializing' || state === 'retrying';
+  }
+
+  getWalletCoins() {
+    const online = this.isOnlineMode();
+    if (this.databus && typeof this.databus.getCoins === 'function') return this.databus.getCoins(online);
+    const save = (this.databus && this.databus.save) || {};
+    return online ? (save.coins || 0) : (save.offlineCoins || 0);
+  }
+
+  showToastSafe(title) {
+    try {
+      if (typeof wx !== 'undefined' && wx && wx.showToast) {
+        wx.showToast({ title: String(title || '').slice(0, 40), icon: 'none', duration: 1700 });
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  /** 离线单机签到：奖励进入 offlineCoins（不上传、不与服务端余额合并） */
+  offlineCheckin() {
+    if (!this.databus.canCheckinToday()) {
+      this.claimingCheckin = false;
+      return false;
+    }
+    const policy = this.network ? this.network.remotePolicy : null;
+    const coins = (policy && policy.dailyCheckinCoins) || 100;
+    const streak = (this.databus.save.checkinStreak || 0) + 1;
+    const ok = this.databus.recordCheckin(coins, streak);
+    this.claimingCheckin = false;
+    this.audio.play(ok ? 'coin' : 'ouch', 50);
+    if (ok) this.showToastSafe(`离线单机签到 +${coins} 离线金币`);
+    return ok;
   }
 
   update(dt) {
@@ -166,7 +212,7 @@ export default class HomeScene {
       pillH,
       PALETTE.WHITE,
       drawCoinIcon,
-      `${this.databus.save.coins}`
+      `${this.getWalletCoins()}`
     );
 
     drawJellyButton(ctx, rankRect.x, rankRect.y, rankRect.w, rankRect.h, {
@@ -373,7 +419,9 @@ export default class HomeScene {
     ctx.fillStyle = 'rgba(63, 46, 38, 0.62)';
     ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
 
-    const hasAd = Boolean(this.adManager && this.adManager.isRewardedAvailable());
+    // 3 倍签到广告依赖服务端 SSV intent：离线/未就绪时不显示广告入口（不展示假成功）
+    const onlineMode = this.isOnlineMode();
+    const hasAd = onlineMode && Boolean(this.adManager && this.adManager.isRewardedAvailable());
     const mw = Math.min(344, SCREEN_WIDTH - 24);
     const mh = this.dailyTab === 'achieve' ? 426 : (hasAd ? 368 : 318);
     const mx = (SCREEN_WIDTH - mw) / 2;
@@ -418,22 +466,39 @@ export default class HomeScene {
 
       ctx.font = `700 12px ${FONT_FAMILY}`;
       ctx.fillStyle = PALETTE.INK_SOFT;
-      const dailyHint = hasAd
-        ? (canClaim ? '今日补给就绪，看视频可直接领 3 倍萝卜币！' : '今日补给已领取，明天记得再来摸鱼~')
-        : (canClaim ? '每日签到可领取 100 萝卜币，记得每天来哦~' : '今日补给已领取，明天记得再来摸鱼~');
+      let dailyHint;
+      if (!onlineMode) {
+        const authState = this.network ? this.network.authState : 'offline';
+        if (authState === 'retrying') {
+          dailyHint = canClaim ? '登录重试中：可先离线签到，奖励进入离线钱包' : '登录重试中：今日已领取，明早再来';
+        } else if (authState === 'initializing') {
+          dailyHint = canClaim ? '正在连接服务器：离线签到奖励进入离线钱包' : '正在连接服务器：今日已领取';
+        } else {
+          dailyHint = canClaim ? '离线单机：签到奖励进入离线钱包，不计入联机' : '今日补给已领取，明天记得再来摸鱼~';
+        }
+      } else {
+        dailyHint = hasAd
+          ? (canClaim ? '今日补给就绪，看视频可直接领 3 倍萝卜币！' : '今日补给已领取，明天记得再来摸鱼~')
+          : (canClaim ? '每日签到可领取 100 萝卜币，记得每天来哦~' : '今日补给已领取，明天记得再来摸鱼~');
+      }
       ctx.fillText(dailyHint, SCREEN_WIDTH / 2, my + 186);
 
       const policy = this.network ? this.network.remotePolicy : { dailyCheckinCoins: 100, dailyAdCheckinCoins: 300 };
+      const normalCoins = policy.dailyCheckinCoins || 100;
+      const adCoins = policy.dailyAdCheckinCoins || 300;
       const normalBtn = { x: mx + 22, y: my + 212, w: mw - 44, h: hasAd ? 42 : 46 };
       const closeBtn = { x: SCREEN_WIDTH / 2 - 60, y: my + mh - 42, w: 120, h: 32 };
       this.hitboxes.dailyClaim = normalBtn;
       this.hitboxes.dailyClaimAd = null;
       this.hitboxes.closeModal = closeBtn;
 
+      const normalLabel = canClaim
+        ? (hasAd ? `免费领取 +${normalCoins}` : (onlineMode ? `每日领取 +${normalCoins}` : `离线签到 +${normalCoins}`))
+        : '今日已领取';
       drawJellyButton(ctx, normalBtn.x, normalBtn.y, normalBtn.w, normalBtn.h, {
         fill: canClaim ? (hasAd ? PALETTE.WHITE : PALETTE.ORANGE) : '#E2E8F0',
         icon: drawCoinIcon,
-        label: canClaim ? (hasAd ? `免费领取 +${policy.dailyCheckinCoins}` : `每日领取 +${policy.dailyCheckinCoins}`) : '今日已领取',
+        label: normalLabel,
         textColor: (!hasAd && canClaim) ? PALETTE.WHITE : PALETTE.INK,
         textStrokeWidth: (!hasAd && canClaim) ? 2.5 : 0,
         fontSize: hasAd ? 14 : 15,
@@ -447,7 +512,7 @@ export default class HomeScene {
         drawJellyButton(ctx, adBtn.x, adBtn.y, adBtn.w, adBtn.h, {
           fill: canClaim ? PALETTE.ORANGE : '#CBD5E1',
           icon: drawTvAdIcon,
-          label: canClaim ? `3倍超级补给 +${policy.dailyAdCheckinCoins}` : '明日再来',
+          label: canClaim ? `3倍超级补给 +${adCoins}` : '明日再来',
           fontSize: 15,
           disabled: !canClaim,
           lip: 4,
@@ -558,7 +623,7 @@ export default class HomeScene {
 
     // Online/Auth status pill + Nickname switcher
     const authState = this.network ? this.network.authState : 'offline';
-    let statusText = '离线练习榜 (未连实时服)';
+    let statusText = '离线模式 · 单机练习榜';
     let statusColor = '#64748B';
     if (authState === 'authenticated') {
       statusText = '微信实名联机';
@@ -567,8 +632,17 @@ export default class HomeScene {
       statusText = '游客体验联机';
       statusColor = '#0284C7';
     } else if (authState === 'initializing') {
-      statusText = '正在连接实时服...';
+      statusText = '正在连接服务器...';
       statusColor = '#D97706';
+    } else if (authState === 'retrying') {
+      statusText = '登录重试中... (单机可玩)';
+      statusColor = '#D97706';
+    } else if (authState === 'offline') {
+      statusText = '离线模式 (offline) · 单机钱包';
+      statusColor = '#64748B';
+    } else if (authState === 'failed') {
+      statusText = '联机不可用 (failed) · 单机模式';
+      statusColor = '#DC2626';
     }
     ctx.font = `700 10px ${FONT_FAMILY}`;
     ctx.fillStyle = statusColor;
@@ -764,7 +838,7 @@ export default class HomeScene {
         const buyBtn = { x: mx + mw - 102, y: ry + 19, w: 78, h: 36, skin: sk };
         this.hitboxes.skins.push(buyBtn);
         drawJellyButton(ctx, buyBtn.x, buyBtn.y, buyBtn.w, buyBtn.h, {
-          fill: this.databus.save.coins >= sk.cost ? PALETTE.ORANGE : '#FCA5A5',
+          fill: this.getWalletCoins() >= sk.cost ? PALETTE.ORANGE : '#FCA5A5',
           icon: drawCoinIcon,
           label: `${sk.cost}`,
           fontSize: 12,
@@ -871,7 +945,7 @@ export default class HomeScene {
         const upBtn = { x: mx + mw - 98, y: ry + 26, w: 72, h: 36, towerId: cfg.id };
         this.hitboxes.techUpgrades.push(upBtn);
         const maxTech = this.databus.getMaxTowerTechLevel ? this.databus.getMaxTowerTechLevel() : 8;
-        const canAfford = techLv < maxTech && this.databus.save.coins >= techCost;
+        const canAfford = techLv < maxTech && this.getWalletCoins() >= techCost;
         drawJellyButton(ctx, upBtn.x, upBtn.y, upBtn.w, upBtn.h, {
           fill: techLv >= maxTech ? '#CBD5E1' : (canAfford ? PALETTE.MINT : '#FCA5A5'),
           icon: techLv < maxTech ? drawCoinIcon : null,
@@ -993,12 +1067,26 @@ export default class HomeScene {
         for (let i = 0; i < this.hitboxes.skins.length; i++) {
           const item = this.hitboxes.skins[i];
           if (pointInRect(x, y, item)) {
-            const ok = this.databus.unlockOrEquipSkin(item.skin.id, item.skin.cost);
-            if (ok && this.network) {
-              if (this.network.unlockOrEquipSkin) this.network.unlockOrEquipSkin(this.databus, item.skin.id);
-              else this.network.syncProgress(this.databus);
+            const skinId = item.skin.id;
+            const cost = item.skin.cost || 0;
+            if (this.isOnlineMode() && this.network && typeof this.network.unlockOrEquipSkin === 'function') {
+              // 在线：由服务端校验余额、扣费并解锁/穿戴，成功后才应用权威 profile
+              this.network.unlockOrEquipSkin(this.databus, skinId).then((res) => {
+                const ok = Boolean(res && res.ok);
+                this.audio.play(ok ? 'upgrade' : 'ouch', 80);
+                if (!ok) this.showToastSafe(`${formatNetworkError(res, '购买或穿戴失败')}（余额未变化）`);
+              }).catch(() => {
+                this.audio.play('ouch', 80);
+                this.showToastSafe('网络异常，购买未完成，余额未变化');
+              });
+            } else {
+              // 离线单机：只能使用离线钱包 offlineCoins
+              const ok = this.databus.unlockOrEquipSkin(skinId, cost);
+              this.audio.play(ok ? 'upgrade' : 'ouch', 80);
+              if (!ok) {
+                this.showToastSafe(this.databus.getOfflineCoins() >= cost ? '穿戴失败，请重试' : '离线钱包金币不足');
+              }
             }
-            this.audio.play(ok ? 'upgrade' : 'ouch', 80);
             return;
           }
         }
@@ -1024,12 +1112,24 @@ export default class HomeScene {
         const ups = this.hitboxes.techUpgrades || [];
         for (let i = 0; i < ups.length; i++) {
           if (pointInRect(x, y, ups[i])) {
-            const ok = this.databus.upgradeTowerTech(ups[i].towerId);
-            if (ok && this.network) {
-              if (this.network.upgradeTowerTech) this.network.upgradeTowerTech(this.databus, ups[i].towerId);
-              else this.network.syncProgress(this.databus);
+            const towerId = ups[i].towerId;
+            if (this.isOnlineMode() && this.network && typeof this.network.upgradeTowerTech === 'function') {
+              // 在线：服务端校验并扣费，成功后 profile 覆盖权威余额
+              this.network.upgradeTowerTech(this.databus, towerId).then((res) => {
+                const ok = Boolean(res && res.ok);
+                this.audio.play(ok ? 'upgrade' : 'ouch', 80);
+                if (!ok) this.showToastSafe(`${formatNetworkError(res, '科研升级失败')}（余额未变化）`);
+              }).catch(() => {
+                this.audio.play('ouch', 80);
+                this.showToastSafe('网络异常，科研升级未完成，余额未变化');
+              });
+            } else {
+              const ok = this.databus.upgradeTowerTech(towerId);
+              this.audio.play(ok ? 'upgrade' : 'ouch', 80);
+              if (!ok) {
+                this.showToastSafe(this.databus.getOfflineCoins() >= this.databus.getTowerTechCost(towerId) ? '已满级或暂不可升级' : '离线钱包金币不足');
+              }
             }
-            this.audio.play(ok ? 'upgrade' : 'ouch', 80);
             return;
           }
         }
@@ -1055,11 +1155,25 @@ export default class HomeScene {
             const item = cList[i];
             if (pointInRect(x, y, item)) {
               const prog = item.ach.getProgress(this.databus);
-              if (prog.cur >= prog.target && this.databus.claimAchievement(item.ach.id, item.ach.rewardCoins)) {
-                if (this.network && this.network.claimAchievement) {
-                  this.network.claimAchievement(this.databus, item.ach.id);
-                }
+              if (prog.cur < prog.target) {
+                this.audio.play('ouch', 80);
+                return;
+              }
+              if (this.isOnlineMode() && this.network && typeof this.network.claimAchievement === 'function') {
+                // 在线：服务端校验进度并入账，成功后 applyServerProfile 更新权威金币与已领取列表
+                this.network.claimAchievement(this.databus, item.ach.id).then((res) => {
+                  const ok = Boolean(res && res.ok);
+                  this.audio.play(ok ? 'victory' : 'ouch', 80);
+                  if (ok) this.showToastSafe(`成就奖励 +${item.ach.rewardCoins} 已到账`);
+                  else this.showToastSafe(formatNetworkError(res, '成就领取失败，奖励未发放'));
+                }).catch(() => {
+                  this.audio.play('ouch', 80);
+                  this.showToastSafe('网络异常，成就领取未完成');
+                });
+              } else if (this.databus.claimAchievement(item.ach.id, item.ach.rewardCoins)) {
+                // 离线单机：成就奖励进入离线钱包
                 this.audio.play('victory', 60);
+                this.showToastSafe(`离线领取成就 +${item.ach.rewardCoins} 离线金币`);
               } else {
                 this.audio.play('ouch', 80);
               }
@@ -1074,36 +1188,85 @@ export default class HomeScene {
           return;
         }
         if (!this.databus.canCheckinToday() || this.claimingCheckin) return;
+
+        // 普通签到：登录进行中先等待，避免把离线签到日期写死导致当天在线签到被锁。
         if (this.hitboxes.dailyClaim && pointInRect(x, y, this.hitboxes.dailyClaim)) {
-          this.claimingCheckin = true;
-          this.network.claimCheckin(this.databus, false).then((res) => {
-            this.claimingCheckin = false;
-            if (res && res.ok) {
-              if (res.offline) {
-                this.databus.recordCheckin(res.coins, res.streak);
-              }
-              this.audio.play('coin', 50);
-            }
-          }).catch(() => {
-            this.claimingCheckin = false;
-          });
-          return;
-        }
-        if (this.hitboxes.dailyClaimAd && pointInRect(x, y, this.hitboxes.dailyClaimAd)) {
-          this.claimingCheckin = true;
-          this.adManager.showRewarded('daily_checkin_3x', () => {
-            this.network.claimCheckin(this.databus, true).then((res) => {
+          if (this.isAuthPending()) {
+            this.showToastSafe('正在连接服务器，请稍候再签到');
+            return;
+          }
+          if (this.isOnlineMode() && this.network && typeof this.network.claimCheckin === 'function') {
+            this.claimingCheckin = true;
+            const requestId = this.network.makeRequestId ? this.network.makeRequestId('chk') : undefined;
+            this.network.claimCheckin(this.databus, { withAd: false, requestId }).then((res) => {
               this.claimingCheckin = false;
               if (res && res.ok) {
-                if (res.offline) {
-                  this.databus.recordCheckin(res.coins, res.streak);
+                this.audio.play('coin', 50);
+                const gained = (typeof res.rewardCoins === 'number')
+                  ? res.rewardCoins
+                  : ((typeof res.coins === 'number') ? res.coins : null);
+                this.showToastSafe(gained !== null ? `签到成功 +${gained} 萝卜币` : '签到成功，奖励已到账');
+              } else if (res && res.alreadyClaimed) {
+                // 服务端确认今日已领取：profile 已由网络层同步，不再发任何奖励
+                this.audio.play('coin', 50);
+                this.showToastSafe('今日已签到，奖励不重复发放');
+              } else if (isLocalWalletFailure(res)) {
+                // 请求发出前就离线/未登录：改走离线单机钱包
+                this.offlineCheckin();
+              } else {
+                this.showToastSafe(formatNetworkError(res, '签到失败，请稍后重试'));
+                if (this.network && typeof this.network.refreshProfile === 'function') {
+                  this.network.refreshProfile(this.databus);
                 }
-                this.audio.play('victory', 50);
               }
             }).catch(() => {
               this.claimingCheckin = false;
+              this.showToastSafe('签到失败，请稍后重试');
+            });
+          } else {
+            this.offlineCheckin();
+          }
+          return;
+        }
+
+        // 3 倍广告签到：仅在线可用；展示前由 AdManager 创建 SSV intent，完播后以服务端确认为准
+        if (this.hitboxes.dailyClaimAd && pointInRect(x, y, this.hitboxes.dailyClaimAd)) {
+          if (this.isAuthPending()) {
+            this.showToastSafe('正在连接服务器，请稍候再试');
+            return;
+          }
+          if (!this.isOnlineMode()) {
+            this.showToastSafe('离线模式不支持广告签到，请使用普通签到');
+            return;
+          }
+          this.claimingCheckin = true;
+          this.adManager.showRewarded('daily_checkin_3x', (payload) => {
+            const adIntentId = payload && payload.adIntentId ? payload.adIntentId : '';
+            if (!adIntentId) {
+              this.claimingCheckin = false;
+              this.showToastSafe('缺少广告凭证，广告签到奖励未发放');
+              return;
+            }
+            const requestId = this.network && this.network.makeRequestId ? this.network.makeRequestId('chk') : undefined;
+            // claimCheckin 内部对 202 pending 轮询服务端（约 800ms/次，最多 15s），只有 ok 才算到账
+            Promise.resolve(this.network.claimCheckin(this.databus, { withAd: true, adIntentId, requestId })).then((res) => {
+              this.claimingCheckin = false;
+              if (res && res.ok) {
+                this.audio.play('victory', 50);
+                this.showToastSafe('3 倍签到奖励已到账');
+              } else {
+                // 未确认/离线/拒绝：绝不当成功、不发离线金币；刷新权威 profile 以防 SSV 延迟到账
+                this.showToastSafe(formatNetworkError(res, '广告奖励尚未确认到账，请稍后重试'));
+                if (this.network && typeof this.network.refreshProfile === 'function') {
+                  this.network.refreshProfile(this.databus);
+                }
+              }
+            }).catch(() => {
+              this.claimingCheckin = false;
+              this.showToastSafe('广告奖励确认失败，请稍后重试');
             });
           }, () => {
+            // 广告取消 / intent 预检失败：复位状态，不发奖
             this.claimingCheckin = false;
           });
           return;

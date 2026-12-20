@@ -1,23 +1,49 @@
-import { AD_UNIT_IDS } from '../config/ads';
+import {
+  AD_UNIT_IDS,
+  DEFAULT_AD_POLICY,
+  getAdConfigStatus,
+  isRealAdUnitId,
+} from '../config/ads';
+import { formatNetworkError } from './network';
 
 let instance = null;
 const RETRY_DELAYS = [15000, 30000, 60000];
+// 需要“展示前创建服务端 intent + SSV 透传”的奖励广告位（见 API 契约 §2）
+const SSV_PLACEMENTS = {
+  daily_checkin_3x: true,
+  win_double_coins: true,
+};
+const INTERSTITIAL_CLOSE_GUARD_MS = 45000;
+const REWARDED_CLOSE_GUARD_MS = 120000;
 
 export default class AdManager {
-  constructor(databus, network, audio) {
+  /**
+   * @param {object} [options] 可选注入（仅用于测试/嵌入）：{ adUnitIds?, configStatus? }
+   *   生产路径 main.js 不传该参数，始终读取 js/config/ads.js 的环境配置。
+   */
+  constructor(databus, network, audio, options) {
     if (instance) return instance;
     instance = this;
 
     this.databus = databus;
     this.network = network;
     this.audio = audio || null;
+    this.options = options || {};
+    this._adUnitIdsOverride = this.options.adUnitIds || null;
+    this._configStatusOverride = this.options.configStatus || null;
+    this._rewardedCloseGuardMs = Number(this.options.rewardedCloseGuardMs) > 0
+      ? Number(this.options.rewardedCloseGuardMs)
+      : REWARDED_CLOSE_GUARD_MS;
     this.lastInterstitialAt = 0;
     this.lastRewardedAt = 0;
     this.levelsCompletedSinceAd = 0;
     this.isShowingAd = false;
+    this.intentPending = false;
 
     this.rewardedAd = null;
     this.interstitialAd = null;
+    this.rewardedHandlers = null;
+    this.interstitialHandlers = null;
     this.rewardedReady = false;
     this.interstitialReady = false;
     this.rewardedState = 'idle'; // idle | loading | ready | showing | failed
@@ -31,31 +57,108 @@ export default class AdManager {
     this.rewardedRetryTimer = null;
     this.interstitialRetryTimer = null;
     this.rewardedReloadTimer = null;
+    this.interstitialCloseGuard = null;
+    this.rewardedCloseGuard = null;
 
     this.initWxAds();
   }
 
   isRealAdUnit(id) {
-    return Boolean(
-      typeof id === 'string' &&
-      id.indexOf('adunit-') === 0 &&
-      id.indexOf('placeholder') < 0 &&
-      id.length >= 12
-    );
+    return isRealAdUnitId(id);
+  }
+
+  getAdUnitIds() {
+    return this._adUnitIdsOverride || AD_UNIT_IDS;
+  }
+
+  getConfigStatus() {
+    return this._configStatusOverride || getAdConfigStatus();
+  }
+
+  isRewardedLoaded() {
+    return Boolean(this.rewardedAd && this.rewardedReady && this.rewardedState === 'ready');
   }
 
   isRewardedAvailable() {
-    return Boolean(this.rewardedAd && this.rewardedReady && this.rewardedState === 'ready');
+    return Boolean(this.isRewardedLoaded() && !this.isShowingAd && !this.intentPending);
   }
 
   isInterstitialAvailable() {
     return Boolean(this.interstitialAd && this.interstitialReady && this.interstitialState === 'ready');
   }
 
+  canUseServerVerification() {
+    return Boolean(this.rewardedAd && typeof this.rewardedAd.setServerSideVerificationData === 'function');
+  }
+
+  notifyToast(title) {
+    try {
+      if (typeof wx !== 'undefined' && wx && wx.showToast) {
+        wx.showToast({ title: String(title || '').slice(0, 60), icon: 'none', duration: 1800 });
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
   reportTelemetry(placement, outcome) {
     if (!this.network || !this.network.reportAdEvent) return;
-    const openId = this.databus ? this.databus.save.openId : '';
-    this.network.reportAdEvent(openId, placement, outcome);
+    try {
+      const openId = this.databus ? this.databus.save.openId : '';
+      this.network.reportAdEvent(openId, placement, outcome);
+    } catch (e) {
+      // 遥测失败不影响广告流程
+    }
+  }
+
+  getPolicy() {
+    const remote = (this.network && this.network.remotePolicy) || {};
+    const merged = Object.assign({}, DEFAULT_AD_POLICY, remote);
+    const num = (v, fallback, min, max) => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.max(min, Math.min(max, n));
+    };
+    return {
+      interstitialCooldownSec: num(merged.interstitialCooldownSec, 120, 0, 86400),
+      minLevelForInterstitial: num(merged.minLevelForInterstitial, 2, 1, 999),
+      dailyRewardedLimit: num(merged.dailyRewardedLimit, 20, 0, 100),
+      dailyInterstitialLimit: num(merged.dailyInterstitialLimit, 3, 0, 100),
+      interstitialRewardedSuppressSec: num(merged.interstitialRewardedSuppressSec, 90, 0, 86400),
+      rewardedAdCooldownSec: num(merged.rewardedAdCooldownSec, 3, 0, 600),
+      newUserProtectHours: num(merged.newUserProtectHours, 24, 0, 720),
+    };
+  }
+
+  // 每日广告计数：优先落到 DataBus（按本地日期滚动），否则内存兜底
+  getDailyCount(kind) {
+    if (this.databus && typeof this.databus.getAdDailyCount === 'function') {
+      return this.databus.getAdDailyCount(kind);
+    }
+    if (!this._localAdDaily) this._localAdDaily = { date: '', rewarded: 0, interstitial: 0 };
+    if (this._localAdDaily.date !== this.todayKey()) {
+      this._localAdDaily = { date: this.todayKey(), rewarded: 0, interstitial: 0 };
+    }
+    return this._localAdDaily[kind] || 0;
+  }
+
+  bumpDailyCount(kind) {
+    if (this.databus && typeof this.databus.bumpAdDailyCount === 'function') {
+      this.databus.bumpAdDailyCount(kind);
+      return;
+    }
+    if (!this._localAdDaily) this._localAdDaily = { date: '', rewarded: 0, interstitial: 0 };
+    if (this._localAdDaily.date !== this.todayKey()) {
+      this._localAdDaily = { date: this.todayKey(), rewarded: 0, interstitial: 0 };
+    }
+    this._localAdDaily[kind] = (this._localAdDaily[kind] || 0) + 1;
+  }
+
+  todayKey() {
+    const d = new Date(Date.now() + 8 * 3600 * 1000);
+    const m = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+    return `${d.getUTCFullYear()}-${m < 10 ? `0${m}` : m}-${day < 10 ? `0${day}` : day}`;
   }
 
   clearRetryTimer(kind) {
@@ -65,6 +168,20 @@ export default class AdManager {
     } else if (kind === 'interstitial' && this.interstitialRetryTimer) {
       clearTimeout(this.interstitialRetryTimer);
       this.interstitialRetryTimer = null;
+    }
+  }
+
+  clearInterstitialCloseGuard() {
+    if (this.interstitialCloseGuard) {
+      clearTimeout(this.interstitialCloseGuard);
+      this.interstitialCloseGuard = null;
+    }
+  }
+
+  clearRewardedCloseGuard() {
+    if (this.rewardedCloseGuard) {
+      clearTimeout(this.rewardedCloseGuard);
+      this.rewardedCloseGuard = null;
     }
   }
 
@@ -80,16 +197,19 @@ export default class AdManager {
   }
 
   loadRewarded() {
-    if (!this.rewardedAd || !this.rewardedAd.load) return Promise.resolve(false);
-    if (this.isShowingAd || this.rewardedState === 'showing') return Promise.resolve(false);
+    const ad = this.rewardedAd;
+    if (!ad || !ad.load) return Promise.resolve(false);
+    if (this.isShowingAd || this.intentPending || this.rewardedState === 'showing' || this.rewardedState === 'loading') {
+      return this.rewardedLoadPromise || Promise.resolve(false);
+    }
     if (this.rewardedReady && this.rewardedState === 'ready') return Promise.resolve(true);
-    if (this.rewardedLoadPromise) return this.rewardedLoadPromise;
 
     this.rewardedState = 'loading';
     this.rewardedLoadPromise = Promise.resolve()
-      .then(() => this.rewardedAd.load())
+      .then(() => ad.load())
       .then(() => {
         this.rewardedLoadPromise = null;
+        if (this.rewardedAd !== ad) return false;
         if (this.rewardedState !== 'showing') {
           this.rewardedReady = true;
           this.rewardedState = 'ready';
@@ -100,6 +220,7 @@ export default class AdManager {
       })
       .catch(() => {
         this.rewardedLoadPromise = null;
+        if (this.rewardedAd !== ad) return false;
         if (this.rewardedState !== 'showing') {
           this.rewardedReady = false;
           this.rewardedState = 'failed';
@@ -111,18 +232,21 @@ export default class AdManager {
   }
 
   loadInterstitial() {
-    if (!this.interstitialAd || !this.interstitialAd.load) return Promise.resolve(false);
-    if (this.interstitialState === 'showing') return Promise.resolve(false);
+    const iad = this.interstitialAd;
+    if (!iad || !iad.load) return Promise.resolve(false);
+    if (this.interstitialState === 'showing' || this.interstitialState === 'loading') {
+      return this.interstitialLoadPromise || Promise.resolve(false);
+    }
     if (this.interstitialReady && this.interstitialState === 'ready') return Promise.resolve(true);
-    if (this.interstitialLoadPromise) return this.interstitialLoadPromise;
 
     this.interstitialState = 'loading';
     this.interstitialLoadPromise = Promise.resolve()
-      .then(() => this.interstitialAd.load())
+      .then(() => iad.load())
       .then(() => {
         this.interstitialLoadPromise = null;
+        if (this.interstitialAd !== iad) return false;
         this.interstitialReady = true;
-        this.interstitialState = 'ready';
+        if (this.interstitialState !== 'showing') this.interstitialState = 'ready';
         this.interstitialRetryCount = 0;
         this.clearRetryTimer('interstitial');
         this.reportTelemetry('post_level_interstitial', 'load_success');
@@ -130,8 +254,9 @@ export default class AdManager {
       })
       .catch(() => {
         this.interstitialLoadPromise = null;
+        if (this.interstitialAd !== iad) return false;
         this.interstitialReady = false;
-        this.interstitialState = 'failed';
+        if (this.interstitialState !== 'showing') this.interstitialState = 'failed';
         this.reportTelemetry('post_level_interstitial', 'load_error');
         this.scheduleInterstitialRetry();
         return false;
@@ -146,7 +271,7 @@ export default class AdManager {
     this.rewardedRetryCount += 1;
     this.rewardedRetryTimer = setTimeout(() => {
       this.rewardedRetryTimer = null;
-      if (this.rewardedAd && !this.rewardedReady && !this.isShowingAd) {
+      if (this.rewardedAd && !this.rewardedReady && !this.isShowingAd && !this.intentPending) {
         this.loadRewarded();
       }
     }, delay);
@@ -167,32 +292,39 @@ export default class AdManager {
 
   initWxAds() {
     try {
+      const cfg = this.getConfigStatus();
+      const units = this.getAdUnitIds();
+      // fail-closed：配置无效时不创建任何广告实例
+      if (!cfg || !cfg.configValid) return;
+
       if (
-        this.isRealAdUnit(AD_UNIT_IDS.REWARDED_VIDEO) &&
-        typeof wx !== 'undefined' &&
-        wx.createRewardedVideoAd
+        this.isRealAdUnit(units.REWARDED_VIDEO) &&
+        typeof wx !== 'undefined' && wx && wx.createRewardedVideoAd
       ) {
-        const ad = wx.createRewardedVideoAd({ adUnitId: AD_UNIT_IDS.REWARDED_VIDEO });
+        const ad = wx.createRewardedVideoAd({ adUnitId: units.REWARDED_VIDEO });
         this.rewardedAd = ad;
-        if (ad.onLoad) {
-          ad.onLoad(() => {
+        const handlers = {
+          onLoad: () => {
+            if (this.rewardedAd !== ad) return;
             this.rewardedReady = true;
             if (this.rewardedState !== 'showing') {
               this.rewardedState = 'ready';
             }
             this.rewardedRetryCount = 0;
             this.clearRetryTimer('rewarded');
-          });
-        }
-        if (ad.onError) {
-          ad.onError(() => {
+          },
+          onError: () => {
+            if (this.rewardedAd !== ad) return;
             this.rewardedReady = false;
             if (this.rewardedState !== 'showing') {
               this.rewardedState = 'failed';
             }
             this.scheduleRewardedRetry();
-          });
-        }
+          },
+        };
+        this.rewardedHandlers = handlers;
+        if (ad.onLoad) ad.onLoad(handlers.onLoad);
+        if (ad.onError) ad.onError(handlers.onError);
         this.loadRewarded();
       }
 
@@ -207,105 +339,257 @@ export default class AdManager {
     }
   }
 
+  /**
+   * 插屏广告实例保持单例：只创建一次并绑定一套监听器，关闭后在同一实例上重新 load，
+   * 避免反复 createInterstitialAd 造成实例/监听泄漏。
+   */
   createInterstitialInstance() {
+    if (this.interstitialAd) {
+      if (
+        !this.interstitialReady &&
+        this.interstitialState !== 'showing' &&
+        this.interstitialState !== 'loading'
+      ) {
+        this.loadInterstitial();
+      }
+      return;
+    }
     try {
       this.clearRetryTimer('interstitial');
+      this.clearInterstitialCloseGuard();
       this.interstitialReady = false;
       this.interstitialLoadPromise = null;
+      const cfg = this.getConfigStatus();
+      const units = this.getAdUnitIds();
       if (
-        !this.isRealAdUnit(AD_UNIT_IDS.INTERSTITIAL) ||
-        typeof wx === 'undefined' ||
-        !wx.createInterstitialAd
+        !cfg || !cfg.configValid ||
+        !this.isRealAdUnit(units.INTERSTITIAL) ||
+        typeof wx === 'undefined' || !wx || !wx.createInterstitialAd
       ) {
         this.interstitialAd = null;
+        this.interstitialHandlers = null;
         this.interstitialState = 'idle';
         return;
       }
 
-      if (this.interstitialAd && this.interstitialAd.destroy) {
-        try {
-          this.interstitialAd.destroy();
-        } catch (e) {
-          // ignore
-        }
-      }
-
-      const iad = wx.createInterstitialAd({ adUnitId: AD_UNIT_IDS.INTERSTITIAL });
+      const iad = wx.createInterstitialAd({ adUnitId: units.INTERSTITIAL });
       this.interstitialAd = iad;
       this.interstitialState = 'idle';
-      if (iad.onLoad) {
-        iad.onLoad(() => {
+      const handlers = {
+        onLoad: () => {
+          if (this.interstitialAd !== iad) return;
           this.interstitialReady = true;
           if (this.interstitialState !== 'showing') {
             this.interstitialState = 'ready';
           }
           this.interstitialRetryCount = 0;
           this.clearRetryTimer('interstitial');
-        });
-      }
-      if (iad.onError) {
-        iad.onError(() => {
+        },
+        onError: () => {
+          if (this.interstitialAd !== iad) return;
           this.interstitialReady = false;
           if (this.interstitialState !== 'showing') {
             this.interstitialState = 'failed';
           }
           this.reportTelemetry('post_level_interstitial', 'load_error');
           this.scheduleInterstitialRetry();
-        });
-      }
-      if (iad.onClose) {
-        const onIntClose = () => {
-          if (iad.offClose) iad.offClose(onIntClose);
-          this.interstitialState = 'idle';
+        },
+        onClose: () => {
+          if (this.interstitialAd !== iad) return;
+          this.clearInterstitialCloseGuard();
+          this.interstitialReady = false;
+          if (this.interstitialState === 'showing' || this.interstitialState === 'ready') {
+            this.interstitialState = 'idle';
+          }
           this.interstitialRetryCount = 0;
           this.reportTelemetry('post_level_interstitial', 'close');
-          this.createInterstitialInstance();
-        };
-        iad.onClose(onIntClose);
-      }
+          // 同一实例重新拉取下一个插屏，不重复创建实例
+          this.loadInterstitial();
+        },
+      };
+      this.interstitialHandlers = handlers;
+      if (iad.onLoad) iad.onLoad(handlers.onLoad);
+      if (iad.onError) iad.onError(handlers.onError);
+      if (iad.onClose) iad.onClose(handlers.onClose);
       this.loadInterstitial();
     } catch (e) {
       this.interstitialAd = null;
+      this.interstitialHandlers = null;
       this.interstitialReady = false;
       this.interstitialState = 'failed';
     }
   }
 
   onForeground() {
-    if (this.rewardedAd && !this.rewardedReady && !this.isShowingAd) {
+    this.clearInterstitialCloseGuard();
+    if (this.interstitialState === 'showing') {
+      this.interstitialReady = false;
+      this.interstitialState = 'idle';
+    }
+    if (this.rewardedAd && !this.rewardedReady && !this.isShowingAd && !this.intentPending) {
       this.loadRewarded();
     }
-    if (this.interstitialAd && !this.interstitialReady && this.interstitialState !== 'showing') {
+    if (
+      this.interstitialAd &&
+      !this.interstitialReady &&
+      this.interstitialState !== 'showing'
+    ) {
       this.loadInterstitial();
     }
   }
 
   /**
-   * 播放激励视频广告：严格校验 res && res.isEnded === true，且防重入与状态机互斥
+   * 播放激励视频广告（状态机 + 防重入）。
+   * - 仅 daily_checkin_3x / win_double_coins 需要展示前 intent 预检与 SSV 透传；
+   *   intent 失败、能力缺失或 setServerSideVerificationData 失败都会取消展示。
+   * - 广告完播只回调 onReward({ adIntentId, placement }) 通知调用方走服务端领奖；
+   *   AdManager 本身不发放任何奖励/货币。
    */
-  showRewarded(placement, onReward, onCancel) {
-    if (this.isShowingAd || this.rewardedState === 'showing') {
-      if (onCancel) onCancel('BUSY');
+  showRewarded(placement, onReward, onCancel, options) {
+    const showOptions = options && typeof options === 'object' ? options : {};
+    const cancel = (reason, extra) => {
+      if (!onCancel) return;
+      try {
+        onCancel(reason, extra);
+      } catch (e) {
+        // 调用方回调异常不影响广告状态机
+      }
+    };
+
+    if (this.isShowingAd || this.rewardedState === 'showing' || this.intentPending || this.interstitialState === 'showing') {
+      cancel('BUSY');
       return;
     }
     if (!this.isRewardedAvailable()) {
-      if (onCancel) onCancel('NOT_READY');
+      this.notifyToast('广告还没准备好，请稍后再试');
+      cancel('NOT_READY');
+      return;
+    }
+
+    const policy = this.getPolicy();
+    if (this.getDailyCount('rewarded') >= policy.dailyRewardedLimit) {
+      this.notifyToast('今日激励视频次数已用完，明天再来吧');
+      cancel('DAILY_LIMIT');
+      return;
+    }
+
+    const needsIntent = Boolean(SSV_PLACEMENTS[placement]);
+    if (needsIntent && !this.canUseServerVerification()) {
+      this.notifyToast('当前微信版本不支持广告服务端验证，请升级微信后重试');
+      cancel('SSV_UNSUPPORTED');
       return;
     }
 
     const sessionId = ++this.rewardedSessionId;
-    let settled = false;
     this.isShowingAd = true;
+    this.intentPending = needsIntent;
+
+    const intentPromise = needsIntent
+      ? Promise.resolve().then(() => {
+        if (!this.network || typeof this.network.createAdIntent !== 'function') {
+          return { ok: false, code: 'INTENT_UNSUPPORTED', error: '当前网络模块不支持广告奖励校验' };
+        }
+        return this.network.createAdIntent(this.databus, placement, showOptions.winToken);
+      })
+      : Promise.resolve(null);
+
+    Promise.resolve(intentPromise).then((intentRes) => {
+      if (sessionId !== this.rewardedSessionId) return;
+      this.intentPending = false;
+
+      if (this.rewardedState === 'showing') {
+        this.isShowingAd = false;
+        cancel('BUSY');
+        return;
+      }
+      if (!this.isRewardedLoaded()) {
+        this.isShowingAd = false;
+        this.notifyToast('广告还没准备好，请稍后再试');
+        cancel('NOT_READY');
+        return;
+      }
+
+      let payload = { placement, adIntentId: '' };
+      let ssvData = {
+        userId: (this.databus && this.databus.save && this.databus.save.openId) || '',
+        rewardItem: placement,
+        rewardAmount: 0,
+        customData: '',
+      };
+
+      if (needsIntent) {
+        const intentId = (intentRes && intentRes.ok && typeof intentRes.intentId === 'string')
+          ? intentRes.intentId
+          : '';
+        if (!intentId) {
+          this.isShowingAd = false;
+          this.notifyToast(formatNetworkError(intentRes, '广告奖励校验失败，请稍后再试'));
+          cancel('INTENT_FAILED', intentRes || {});
+          return;
+        }
+        payload = { placement, adIntentId: intentId };
+        ssvData = {
+          userId: (this.databus && this.databus.save && this.databus.save.openId) || '',
+          rewardItem: placement,
+          rewardAmount: 1,
+          customData: intentId,
+        };
+      }
+
+      // 必须在 show() 之前调用 setServerSideVerificationData。
+      // 非 SSV 广告位在支持该能力时写入空 customData，避免复用上一个 intent 触发误回调。
+      const hasSsvApi = typeof this.rewardedAd.setServerSideVerificationData === 'function';
+      if (hasSsvApi) {
+        try {
+          this.rewardedAd.setServerSideVerificationData(ssvData);
+        } catch (e) {
+          if (needsIntent) {
+            this.isShowingAd = false;
+            this.notifyToast('广告服务端验证设置失败，已取消');
+            cancel('SSV_SETUP_FAILED', payload);
+            return;
+          }
+        }
+      } else if (needsIntent) {
+        this.isShowingAd = false;
+        this.notifyToast('当前微信版本不支持广告服务端验证，请升级微信后重试');
+        cancel('SSV_UNSUPPORTED');
+        return;
+      }
+
+      this.startRewardedShow(sessionId, placement, payload, onReward, onCancel);
+    }).catch(() => {
+      if (sessionId !== this.rewardedSessionId) return;
+      this.intentPending = false;
+      this.isShowingAd = false;
+      this.notifyToast('广告奖励校验失败，请稍后再试');
+      cancel('INTENT_FAILED');
+    });
+  }
+
+  startRewardedShow(sessionId, placement, payload, onReward, onCancel) {
+    const ad = this.rewardedAd;
+    let settled = false;
     this.rewardedState = 'showing';
     if (this.audio) this.audio.pauseBgm();
+
+    const cleanupCloseListener = () => {
+      if (ad && ad.offClose) {
+        try {
+          ad.offClose(onCloseHandler);
+        } catch (e) {
+          // ignore
+        }
+      }
+    };
 
     const finishCancel = (reason, outcome) => {
       if (settled || sessionId !== this.rewardedSessionId) return;
       settled = true;
-      if (this.rewardedAd && this.rewardedAd.offClose) {
-        this.rewardedAd.offClose(onCloseHandler);
-      }
+      cleanupCloseListener();
+      this.clearRewardedCloseGuard();
       this.isShowingAd = false;
+      this.intentPending = false;
       this.rewardedReady = false;
       this.rewardedState = outcome === 'load_fail' ? 'failed' : 'idle';
       if (this.audio) this.audio.resumeBgm();
@@ -321,21 +605,28 @@ export default class AdManager {
     const finishSuccess = () => {
       if (settled || sessionId !== this.rewardedSessionId) return;
       settled = true;
-      if (this.rewardedAd && this.rewardedAd.offClose) {
-        this.rewardedAd.offClose(onCloseHandler);
-      }
+      cleanupCloseListener();
+      this.clearRewardedCloseGuard();
       this.isShowingAd = false;
+      this.intentPending = false;
       this.rewardedReady = false;
       this.rewardedState = 'idle';
       this.lastRewardedAt = Date.now();
+      this.bumpDailyCount('rewarded');
       if (this.audio) this.audio.resumeBgm();
-      if (this.databus) {
+      if (this.databus && this.databus.save) {
         this.databus.save.totalAdsWatched = (this.databus.save.totalAdsWatched || 0) + 1;
-        this.databus.persist();
+        if (this.databus.persist) this.databus.persist();
       }
       this.reportTelemetry(placement, 'rewarded');
       this.scheduleRewardedReload(350);
-      if (onReward) onReward();
+      // 只通知“广告已完播”，奖励由调用方携带 adIntentId 向服务端申请，并以服务端确认为准
+      if (onReward) {
+        onReward({
+          adIntentId: payload.adIntentId || '',
+          placement: payload.placement || placement,
+        });
+      }
     };
 
     const onCloseHandler = (res) => {
@@ -347,64 +638,119 @@ export default class AdManager {
       }
     };
 
-    if (this.rewardedAd.onClose) {
-      this.rewardedAd.onClose(onCloseHandler);
-    }
+    if (ad.onClose) ad.onClose(onCloseHandler);
 
-    Promise.resolve()
-      .then(() => this.rewardedAd.show())
-      .catch(() => {
+    const applySsvAgain = () => {
+      if (typeof ad.setServerSideVerificationData !== 'function') return;
+      if (payload.adIntentId) {
+        ad.setServerSideVerificationData({
+          userId: (this.databus && this.databus.save && this.databus.save.openId) || '',
+          rewardItem: payload.placement || placement,
+          rewardAmount: 1,
+          customData: payload.adIntentId,
+        });
+      } else {
+        ad.setServerSideVerificationData({
+          userId: (this.databus && this.databus.save && this.databus.save.openId) || '',
+          rewardItem: payload.placement || placement,
+          rewardAmount: 0,
+          customData: '',
+        });
+      }
+    };
+
+    const showOnce = () => {
+      try {
+        return Promise.resolve(ad.show());
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    };
+
+    const armCloseGuard = () => {
+      if (settled || sessionId !== this.rewardedSessionId) return;
+      this.clearRewardedCloseGuard();
+      this.rewardedCloseGuard = setTimeout(() => {
         if (settled || sessionId !== this.rewardedSessionId) return;
-        this.rewardedReady = false;
-        return this.rewardedAd.load()
-          .then(() => {
-            if (settled || sessionId !== this.rewardedSessionId) return;
-            this.rewardedReady = true;
-            return this.rewardedAd.show();
-          })
-          .catch(() => {
-            if (typeof wx !== 'undefined' && wx.showToast) {
-              wx.showToast({ title: '广告加载失败，请稍后重试', icon: 'none', duration: 1400 });
-            }
-            finishCancel('LOAD_FAIL', 'load_fail');
-          });
-      });
+        this.notifyToast('广告关闭状态未确认，已恢复');
+        finishCancel('CLOSE_TIMEOUT', 'skipped');
+      }, this._rewardedCloseGuardMs);
+    };
+
+    // Arm before show(): some platform versions may leave show() pending forever.
+    armCloseGuard();
+    showOnce().then(armCloseGuard).catch(() => {
+      if (settled || sessionId !== this.rewardedSessionId) return undefined;
+      this.rewardedReady = false;
+      return Promise.resolve()
+        .then(() => ad.load())
+        .then(() => {
+          if (settled || sessionId !== this.rewardedSessionId) return undefined;
+          this.rewardedReady = true;
+          applySsvAgain();
+          return ad.show().then(armCloseGuard);
+        })
+        .catch(() => {
+          if (settled || sessionId !== this.rewardedSessionId) return undefined;
+          this.notifyToast('广告加载失败，请稍后重试');
+          finishCancel('LOAD_FAIL', 'load_fail');
+          return undefined;
+        });
+    });
   }
 
   /**
-   * 关卡胜利后的温和插屏策略：仅在 show() 真正成功时刷新冷却与关卡计数
+   * 关卡胜利后的温和插屏策略：仅 show() 成功才刷新冷却与计数；
+   * 受 每日上限 / 冷却 / 最少关卡 / 激励广告后抑制 约束，关闭后在同一实例重新加载。
    */
   maybeShowInterstitial(levelId) {
+    if (this.isShowingAd || this.intentPending) return;
+    if (this.interstitialState === 'showing') return;
     if (!this.isInterstitialAvailable()) return;
+
     this.levelsCompletedSinceAd += 1;
-    const policy = this.network ? this.network.remotePolicy : { interstitialCooldownSec: 120, minLevelForInterstitial: 2 };
-    if (levelId < (policy.minLevelForInterstitial || 2)) return;
+    const policy = this.getPolicy();
+    if (Number(levelId) < policy.minLevelForInterstitial) return;
     if (this.levelsCompletedSinceAd < 2) return;
 
     const now = Date.now();
-    if (now - this.lastRewardedAt < 90000) return;
-    if (now - this.lastInterstitialAt < (policy.interstitialCooldownSec || 120) * 1000) return;
+    if (now - this.lastRewardedAt < policy.interstitialRewardedSuppressSec * 1000) return;
+    if (now - this.lastInterstitialAt < policy.interstitialCooldownSec * 1000) return;
+    const createdAt = Number(this.databus && this.databus.save && this.databus.save.createdAt) || 0;
+    if (createdAt > 0 && policy.newUserProtectHours > 0 &&
+      now - createdAt < policy.newUserProtectHours * 3600 * 1000) return;
+    if (this.getDailyCount('interstitial') >= policy.dailyInterstitialLimit) return;
 
+    const iad = this.interstitialAd;
+    if (!iad || typeof iad.show !== 'function') return;
     this.interstitialReady = false;
     this.interstitialState = 'showing';
     this.reportTelemetry('post_level_interstitial', 'request_attempt');
 
-    const hadOnClose = Boolean(this.interstitialAd && this.interstitialAd.onClose);
     Promise.resolve()
-      .then(() => this.interstitialAd.show())
+      .then(() => iad.show())
       .then(() => {
         this.lastInterstitialAt = Date.now();
         this.levelsCompletedSinceAd = 0;
+        this.bumpDailyCount('interstitial');
         this.reportTelemetry('post_level_interstitial', 'show_call_success');
-        if (!hadOnClose) {
-          this.interstitialState = 'idle';
-          this.createInterstitialInstance();
-        }
+        // 平台未触发 onClose 时的兜底，避免状态永久停在 showing
+        this.clearInterstitialCloseGuard();
+        this.interstitialCloseGuard = setTimeout(() => {
+          this.interstitialCloseGuard = null;
+          if (this.interstitialState === 'showing') {
+            this.interstitialReady = false;
+            this.interstitialState = 'idle';
+            this.loadInterstitial();
+          }
+        }, INTERSTITIAL_CLOSE_GUARD_MS);
       })
       .catch(() => {
+        this.clearInterstitialCloseGuard();
+        this.interstitialReady = false;
         this.interstitialState = 'failed';
         this.reportTelemetry('post_level_interstitial', 'show_error');
-        this.createInterstitialInstance();
+        this.loadInterstitial();
       });
   }
 }

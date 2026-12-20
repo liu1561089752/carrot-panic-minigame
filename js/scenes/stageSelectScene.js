@@ -20,15 +20,28 @@ import {
 } from '../ui/icons';
 
 export default class StageSelectScene {
-  constructor(initialChapterIdx, databus, adManager, audio, onBackHome, onStartLevel) {
+  constructor(initialChapterIdx, databus, adManager, audio, onBackHome, onStartLevel, network) {
     this.chapterIdx = initialChapterIdx || 0;
     this.databus = databus;
     this.adManager = adManager;
     this.audio = audio;
+    this.network = network || null;
     this.onBackHome = onBackHome;
     this.onStartLevel = onStartLevel;
     this.time = 0;
     this.hitboxes = {};
+  }
+
+  /** 在线会话显示服务端权威余额；离线/未登录显示离线单机钱包 */
+  getWalletCoins() {
+    const online = Boolean(
+      this.network &&
+      typeof this.network.isOnlineSession === 'function' &&
+      this.network.isOnlineSession()
+    );
+    if (this.databus && typeof this.databus.getCoins === 'function') return this.databus.getCoins(online);
+    const save = (this.databus && this.databus.save) || {};
+    return online ? (save.coins || 0) : (save.offlineCoins || 0);
   }
 
   update(dt) {
@@ -104,7 +117,7 @@ export default class StageSelectScene {
       34,
       PALETTE.WHITE,
       drawCoinIcon,
-      `${this.databus.save.coins}`
+      `${this.getWalletCoins()}`
     );
 
     // Winding 6-node serpentine path

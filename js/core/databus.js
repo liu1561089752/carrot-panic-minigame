@@ -2,10 +2,11 @@ import { LEVEL_CONFIGS } from '../config/levels';
 
 const SAVE_KEY = 'carrot_td_save_v1';
 const SAVE_BACKUP_KEY = 'carrot_td_save_backup_v1';
-const SAVE_VERSION = 2;
+const SAVE_VERSION = 3;
 const MAX_TOWER_TECH = 8;
 const TOWER_KEYS = ['bottle', 'sun', 'lemon', 'windmill', 'tesla', 'rocket'];
 const ALLOWED_SKINS = ['classic', 'cool', 'astronaut', 'rich'];
+const MAX_COINS = 9999999;
 
 let instance = null;
 
@@ -37,7 +38,12 @@ export function createDefaultSave() {
     version: SAVE_VERSION,
     openId: randId,
     nickname: '护苗小波波',
-    coins: 320,
+    // coins：服务端权威余额（仅由 applyServerProfile / 服务端确认结果写入）
+    coins: 0,
+    // offlineCoins：本地单机钱包（离线获得/消耗；不上传、不与服务端金币相加）
+    offlineCoins: 320,
+    offlineEarnedTotal: 0,
+    createdAt: Date.now(),
     muted: false,
     equippedSkin: 'classic',
     unlockedSkins: ['classic'],
@@ -47,10 +53,74 @@ export function createDefaultSave() {
     checkinStreak: 0,
     totalAdsWatched: 0,
     claimedAchievements: [],
+    adDaily: { date: '', rewarded: 0, interstitial: 0 },
     stats: { obstacles: 0, mysteryBoxes: 0, totalWins: 0 },
     towerTech: { bottle: 1, sun: 1, lemon: 1, windmill: 1, tesla: 1, rocket: 1 },
     levelStats: {},
+    // 联网结算失败且尚未确认的结算请求（使用原 requestId 重试，服务端幂等）。
+    pendingSettlements: [],
   };
+}
+
+function migrateAdDaily(raw) {
+  const src = raw && raw.adDaily && typeof raw.adDaily === 'object' ? raw.adDaily : {};
+  return {
+    date: normalizeDateStr(src.date),
+    rewarded: clampNum(src.rewarded, 0, 100000, 0),
+    interstitial: clampNum(src.interstitial, 0, 100000, 0),
+  };
+}
+
+function cleanPendingSettlement(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const type = raw.type === 'level' || raw.type === 'endless' ? raw.type : '';
+  const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 80) : '';
+  if (!type || !id) return null;
+  const createdAt = clampNum(raw.createdAt, 0, Number.MAX_SAFE_INTEGER, 0);
+  const expiresAt = clampNum(raw.expiresAt, 0, Number.MAX_SAFE_INTEGER, 0);
+  if (type === 'level') {
+    const levelId = clampNum(raw.levelId, 1, 24, 0);
+    const levelToken = typeof raw.levelToken === 'string' ? raw.levelToken.trim().slice(0, 128) : '';
+    if (!levelId || !levelToken) return null;
+    return {
+      type,
+      id,
+      levelId,
+      levelToken,
+      stars: clampNum(raw.stars, 1, 3, 1),
+      goldenCarrot: Boolean(raw.goldenCarrot),
+      allClear: Boolean(raw.allClear),
+      obstaclesCleared: clampNum(raw.obstaclesCleared, 0, 30, 0),
+      mysteryBoxesCleared: clampNum(raw.mysteryBoxesCleared, 0, 8, 0),
+      createdAt,
+      expiresAt,
+    };
+  }
+  const runToken = typeof raw.runToken === 'string' ? raw.runToken.trim().slice(0, 128) : '';
+  if (!runToken) return null;
+  return {
+    type,
+    id,
+    runToken,
+    waves: clampNum(raw.waves, 0, 100000, 0),
+    obstaclesCleared: clampNum(raw.obstaclesCleared, 0, 40, 0),
+    mysteryBoxesCleared: clampNum(raw.mysteryBoxesCleared, 0, 12, 0),
+    createdAt,
+    expiresAt,
+  };
+}
+
+function migratePendingSettlements(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const ids = new Set();
+  for (let i = 0; i < raw.length; i++) {
+    const item = cleanPendingSettlement(raw[i]);
+    if (!item || ids.has(item.id)) continue;
+    ids.add(item.id);
+    out.push(item);
+  }
+  return out.slice(-20);
 }
 
 export function migrateSave(raw) {
@@ -100,11 +170,30 @@ export function migrateSave(raw) {
     }
   }
 
+  // 金币迁移：
+  // - 旧存档没有 offlineCoins 字段：历史本地金币整体迁入离线钱包，服务端余额 coins 归零，
+  //   下一次联机登录由服务端 profile 重新填充（离线钱包不会被覆盖、也不会上传）。
+  // - 新存档：coins 与 offlineCoins 各自独立保留。
+  const hasOfflineWallet = typeof raw.offlineCoins === 'number' && Number.isFinite(raw.offlineCoins);
+  const legacyCoins = clampNum(raw.coins, 0, MAX_COINS, hasOfflineWallet ? 0 : def.offlineCoins);
+  const offlineCoins = hasOfflineWallet ? clampNum(raw.offlineCoins, 0, MAX_COINS, 0) : legacyCoins;
+  const coins = hasOfflineWallet ? legacyCoins : 0;
+  const offlineEarnedTotal = clampNum(
+    raw.offlineEarnedTotal,
+    0,
+    MAX_COINS,
+    hasOfflineWallet ? 0 : offlineCoins
+  );
+
   return {
     version: SAVE_VERSION,
     openId: typeof raw.openId === 'string' && raw.openId ? raw.openId.slice(0, 64) : def.openId,
     nickname: typeof raw.nickname === 'string' && raw.nickname ? raw.nickname.slice(0, 20) : def.nickname,
-    coins: clampNum(raw.coins, 0, 9999999, def.coins),
+    coins,
+    offlineCoins,
+    offlineEarnedTotal,
+    // 老存档没有该字段时记 0（视为老玩家），仅新建存档进入新用户保护期。
+    createdAt: clampNum(raw.createdAt, 0, Number.MAX_SAFE_INTEGER, 0),
     muted: Boolean(raw.muted),
     equippedSkin,
     unlockedSkins,
@@ -114,6 +203,7 @@ export function migrateSave(raw) {
     checkinStreak: clampNum(raw.checkinStreak, 0, 9999, 0),
     totalAdsWatched: clampNum(raw.totalAdsWatched, 0, 999999, 0),
     claimedAchievements,
+    adDaily: migrateAdDaily(raw),
     stats: {
       obstacles: clampNum(rawStats.obstacles, 0, 9999999, 0),
       mysteryBoxes: clampNum(rawStats.mysteryBoxes, 0, 9999999, 0),
@@ -121,6 +211,7 @@ export function migrateSave(raw) {
     },
     towerTech: tech,
     levelStats: cleanLevelStats,
+    pendingSettlements: migratePendingSettlements(raw.pendingSettlements),
   };
 }
 
@@ -174,6 +265,7 @@ export default class DataBus {
     }
   }
 
+  /** 服务端 profile 是联机余额的权威来源；离线钱包 offlineCoins 永不在这里被覆盖/合并。 */
   applyServerProfile(user) {
     if (!user || typeof user !== 'object') return;
     if (user.openId && user.openId !== this.save.openId) {
@@ -183,7 +275,7 @@ export default class DataBus {
       this.save.nickname = user.nickname;
     }
     if (typeof user.coins === 'number') {
-      this.save.coins = clampNum(user.coins, 0, 9999999, this.save.coins);
+      this.save.coins = clampNum(user.coins, 0, MAX_COINS, this.save.coins);
     }
     if (typeof user.endlessBest === 'number') {
       this.save.endlessBest = Math.max(this.save.endlessBest || 0, clampNum(user.endlessBest, 0, 500, 0));
@@ -191,8 +283,9 @@ export default class DataBus {
     if (typeof user.weeklyEndlessBest === 'number') {
       this.save.weeklyEndlessBest = clampNum(user.weeklyEndlessBest, 0, 500, this.save.weeklyEndlessBest || 0);
     }
-    if (user.lastCheckinDate) {
-      this.save.lastCheckinDate = normalizeDateStr(user.lastCheckinDate);
+    if (Object.prototype.hasOwnProperty.call(user, 'lastCheckinDate')) {
+      // 服务端字段（包括空字符串）是联机签到权威值；避免把离线签到日期误当成今日已领。
+      this.save.lastCheckinDate = normalizeDateStr(user.lastCheckinDate) || '';
     }
     if (typeof user.checkinStreak === 'number') {
       this.save.checkinStreak = clampNum(user.checkinStreak, 0, 9999, this.save.checkinStreak);
@@ -244,6 +337,10 @@ export default class DataBus {
         totalWins: Math.max((this.save.stats && this.save.stats.totalWins) || 0, clampNum(user.stats.totalWins, 0, 9999999, 0)),
       };
     }
+    // 防御：任何情况下 offlineCoins 都保持独立数值，不被服务端金币覆盖或清零
+    if (typeof this.save.offlineCoins !== 'number' || !Number.isFinite(this.save.offlineCoins)) {
+      this.save.offlineCoins = 0;
+    }
     this.selectedLevelId = Math.max(this.selectedLevelId || 1, this.getHighestUnlockedLevel());
     this.persist();
   }
@@ -252,15 +349,92 @@ export default class DataBus {
     this.applyServerProfile(user);
   }
 
+  // ---------------------------------------------------------------------------
+  // 钱包：coins = 服务端权威余额；offlineCoins = 离线单机钱包（不上传、不合并）
+  // ---------------------------------------------------------------------------
+
+  getServerCoins() {
+    return clampNum(this.save.coins, 0, MAX_COINS, 0);
+  }
+
+  getOfflineCoins() {
+    return clampNum(this.save.offlineCoins, 0, MAX_COINS, 0);
+  }
+
+  /** 当前可花费余额：在线会话用服务端余额；离线/未登录用离线钱包。 */
+  getCoins(onlineMode) {
+    return onlineMode ? this.getServerCoins() : this.getOfflineCoins();
+  }
+
+  /** 离线钱包加币（只影响本地单机钱包，永不上传服务端）。 */
+  addOfflineCoins(amount, reason) {
+    const delta = Math.max(0, Math.floor(Number(amount) || 0));
+    if (delta <= 0) return 0;
+    const cur = this.getOfflineCoins();
+    const next = Math.min(MAX_COINS, cur + delta);
+    const applied = next - cur;
+    this.save.offlineCoins = next;
+    this.save.offlineEarnedTotal = Math.min(MAX_COINS, (this.save.offlineEarnedTotal || 0) + applied);
+    if (reason) this.save.lastOfflineEarnReason = String(reason).slice(0, 32);
+    this.persist();
+    return applied;
+  }
+
+  spendOfflineCoins(amount) {
+    const cost = Math.max(0, Math.floor(Number(amount) || 0));
+    if (this.getOfflineCoins() < cost) return false;
+    this.save.offlineCoins = this.getOfflineCoins() - cost;
+    this.persist();
+    return true;
+  }
+
+  /** 兼容旧调用：本地加币一律进离线钱包，绝不改动服务端权威余额 coins。 */
+  addCoins(amount) {
+    return this.addOfflineCoins(amount, 'local_add');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 每日广告计数（客户端频控，按本地日期滚动）
+  // ---------------------------------------------------------------------------
+
+  ensureAdDaily() {
+    const today = todayStr();
+    const cur = this.save.adDaily;
+    if (!cur || typeof cur !== 'object' || cur.date !== today) {
+      this.save.adDaily = { date: today, rewarded: 0, interstitial: 0 };
+    }
+    return this.save.adDaily;
+  }
+
+  getAdDailyCount(kind) {
+    const day = this.ensureAdDaily();
+    const key = kind === 'interstitial' ? 'interstitial' : 'rewarded';
+    return clampNum(day[key], 0, 100000, 0);
+  }
+
+  bumpAdDailyCount(kind) {
+    const day = this.ensureAdDaily();
+    const key = kind === 'interstitial' ? 'interstitial' : 'rewarded';
+    day[key] = clampNum(day[key], 0, 100000, 0) + 1;
+    this.persist();
+    return day[key];
+  }
+
+  // ---------------------------------------------------------------------------
+  // 签到 / 关卡 / 成就 / 商店
+  // ---------------------------------------------------------------------------
+
   canCheckinToday() {
     return normalizeDateStr(this.save.lastCheckinDate) !== todayStr();
   }
 
+  /** 离线单机签到：签到奖励进入离线钱包（在线签到结果由服务端 profile 写入）。 */
   recordCheckin(coins, streak) {
     if (!this.canCheckinToday()) return false;
+    const reward = Math.max(0, Math.floor(Number(coins) || 0));
     this.save.lastCheckinDate = todayStr();
     this.save.checkinStreak = streak || ((this.save.checkinStreak || 0) + 1);
-    this.save.coins += coins;
+    this.addOfflineCoins(reward, 'offline_checkin');
     this.persist();
     return true;
   }
@@ -310,7 +484,15 @@ export default class DataBus {
     return highest;
   }
 
-  recordLevelWin(levelId, stars, goldenCarrot, allClear, rewardCoins) {
+  /**
+   * 记录关卡胜利。
+   * options.source:
+   * - 'offline'（默认）：单机结算，rewardCoins 进入离线钱包；
+   * - 'server'：服务端已确认结算，只记录进度/统计，余额由服务端 profile 权威更新；
+   * - 'server-failed'：联机结算未成功，只记录本地进度，不发任何金币。
+   */
+  recordLevelWin(levelId, stars, goldenCarrot, allClear, rewardCoins, options) {
+    const source = (options && options.source) || 'offline';
     const key = String(levelId);
     const prev = this.save.levelStats[key] || {
       cleared: false,
@@ -320,13 +502,15 @@ export default class DataBus {
     };
     this.save.levelStats[key] = {
       cleared: true,
-      stars: Math.max(prev.stars || 0, stars),
+      stars: Math.max(prev.stars || 0, clampNum(stars, 0, 3, 0)),
       goldenCarrot: Boolean(prev.goldenCarrot || goldenCarrot),
       allClear: Boolean(prev.allClear || allClear),
     };
     if (!this.save.stats) this.save.stats = { obstacles: 0, mysteryBoxes: 0, totalWins: 0 };
     this.save.stats.totalWins = (this.save.stats.totalWins || 0) + 1;
-    this.save.coins += rewardCoins;
+    if (source === 'offline') {
+      this.addOfflineCoins(rewardCoins, 'offline_level');
+    }
     this.persist();
   }
 
@@ -339,11 +523,12 @@ export default class DataBus {
     this.persist();
   }
 
+  /** 离线单机领取成就：奖励进入离线钱包；在线领取由服务端 claim 后 applyServerProfile 写入。 */
   claimAchievement(id, rewardCoins) {
     if (!this.save.claimedAchievements) this.save.claimedAchievements = [];
     if (this.save.claimedAchievements.indexOf(id) >= 0) return false;
     this.save.claimedAchievements.push(id);
-    this.save.coins += rewardCoins;
+    this.addOfflineCoins(rewardCoins, 'offline_achievement');
     this.persist();
     return true;
   }
@@ -353,18 +538,48 @@ export default class DataBus {
   }
 
   recordEndlessWave(waveNum) {
-    if (waveNum > (this.save.endlessBest || 0)) {
-      this.save.endlessBest = waveNum;
+    const w = clampNum(waveNum, 0, 999999, 0);
+    if (w > (this.save.endlessBest || 0)) {
+      this.save.endlessBest = w;
     }
-    if (waveNum > (this.save.weeklyEndlessBest || 0)) {
-      this.save.weeklyEndlessBest = waveNum;
+    if (w > (this.save.weeklyEndlessBest || 0)) {
+      this.save.weeklyEndlessBest = w;
     }
     this.persist();
   }
 
-  addCoins(amount) {
-    this.save.coins = Math.max(0, this.save.coins + amount);
+  /** 离线/弱网期间未能确认的结算：保存原始 requestId，联网后由网络层幂等重试。 */
+  addPendingSettlement(op) {
+    const item = cleanPendingSettlement(op);
+    if (!item) return false;
+    if (!Array.isArray(this.save.pendingSettlements)) this.save.pendingSettlements = [];
+    let replaced = false;
+    for (let i = 0; i < this.save.pendingSettlements.length; i++) {
+      if (this.save.pendingSettlements[i] && this.save.pendingSettlements[i].id === item.id) {
+        this.save.pendingSettlements[i] = item;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) this.save.pendingSettlements.push(item);
+    if (this.save.pendingSettlements.length > 20) {
+      this.save.pendingSettlements = this.save.pendingSettlements.slice(-20);
+    }
     this.persist();
+    return true;
+  }
+
+  removePendingSettlement(id) {
+    if (!id || !Array.isArray(this.save.pendingSettlements)) return false;
+    const next = this.save.pendingSettlements.filter((item) => item && item.id !== id);
+    if (next.length === this.save.pendingSettlements.length) return false;
+    this.save.pendingSettlements = next;
+    this.persist();
+    return true;
+  }
+
+  getPendingSettlements() {
+    return Array.isArray(this.save.pendingSettlements) ? this.save.pendingSettlements.slice() : [];
   }
 
   toggleMute() {
@@ -373,6 +588,7 @@ export default class DataBus {
     return this.save.muted;
   }
 
+  /** 离线钱包购买/穿戴皮肤（在线购买走 network.unlockOrEquipSkin 并由服务端扣费）。 */
   unlockOrEquipSkin(skinId, cost) {
     if (this.save.unlockedSkins.indexOf(skinId) >= 0) {
       this.save.equippedSkin = skinId;
@@ -380,8 +596,9 @@ export default class DataBus {
       this.persist();
       return true;
     }
-    if (this.save.coins >= cost) {
-      this.save.coins -= cost;
+    const price = Math.max(0, Math.floor(Number(cost) || 0));
+    if (this.getOfflineCoins() >= price) {
+      this.save.offlineCoins = this.getOfflineCoins() - price;
       this.save.unlockedSkins.push(skinId);
       this.save.equippedSkin = skinId;
       this.trialSkinId = null;
@@ -406,12 +623,13 @@ export default class DataBus {
     return 600 + (lv - 5) * 250;
   }
 
+  /** 离线钱包升级炮塔科研（在线升级走 network.upgradeTowerTech 并由服务端扣费）。 */
   upgradeTowerTech(towerId) {
     const lv = this.getTowerTechLevel(towerId);
     if (lv >= MAX_TOWER_TECH) return false;
     const cost = this.getTowerTechCost(towerId);
-    if (this.save.coins < cost) return false;
-    this.save.coins -= cost;
+    if (this.getOfflineCoins() < cost) return false;
+    this.save.offlineCoins = this.getOfflineCoins() - cost;
     if (!this.save.towerTech) {
       this.save.towerTech = { bottle: 1, sun: 1, lemon: 1, windmill: 1, tesla: 1, rocket: 1 };
     }

@@ -28,11 +28,31 @@ function loadEnvFile() {
 const MAX_USERS = 10000;
 const RATE_LIMIT_WINDOW_MS = 60000;
 const RATE_LIMIT_MAX_REQ = 120;
+const SSV_RATE_LIMIT_WINDOW_MS = 60000;
+const SSV_RATE_LIMIT_MAX_REQ = 6000;
 const MAX_BODY_BYTES = 262144;
 const TOKEN_TTL_MS = 7 * 86400 * 1000;
-const RUN_TTL_MS = 6 * 3600 * 1000;
+const RUN_TTL_MS = 60 * 60 * 1000;
+const WIN_TOKEN_TTL_MS = 10 * 60 * 1000;
+const AD_INTENT_TTL_MS = 10 * 60 * 1000;
+const LEVEL_SESSION_TTL_MS = 30 * 60 * 1000;
+const LEVEL_MIN_CLEAR_MS = 10 * 1000;
+const ENDLESS_MIN_WAVE_MS = 1500;
+const AD_VERIFICATION_RETRY_MS = 700;
+const MAX_ENDLESS_WAVES = 500;
+const ENDLESS_DAILY_REWARD_CAP = 2000;
+const MAX_RISK_EVENTS = 200;
+const MAX_AD_INTENTS = 2000;
+const MAX_AD_TRANSACTIONS = 5000;
+const MAX_LEVEL_SESSIONS = 5000;
+const MAX_RUNS = 2000;
 const MAX_TOWER_TECH = 8;
 const TOWER_IDS = ['bottle', 'sun', 'lemon', 'windmill', 'tesla', 'rocket'];
+const SSV_PLACEMENTS = new Set(['daily_checkin_3x', 'win_double_coins']);
+const AD_INTENT_DAILY_LIMITS = {
+  daily_checkin_3x: 5,
+  win_double_coins: 30,
+};
 
 const SKIN_COSTS = {
   classic: 0,
@@ -93,6 +113,16 @@ function validateProdConfig(env) {
   if (env.ALLOW_DEV_GUEST === 'true') {
     throw new Error('FATAL: ALLOW_DEV_GUEST cannot be enabled in production mode');
   }
+  if (!env.WX_AD_SSV_TOKEN) {
+    throw new Error('FATAL: production mode requires WX_AD_SSV_TOKEN');
+  }
+  if (!env.WX_AD_SSV_ENCODING_AES_KEY) {
+    throw new Error('FATAL: production mode requires WX_AD_SSV_ENCODING_AES_KEY');
+  }
+  const ssvKey = String(env.WX_AD_SSV_ENCODING_AES_KEY);
+  if (ssvKey.length !== 43 || Buffer.from(`${ssvKey}=`, 'base64').length !== 32) {
+    throw new Error('FATAL: WX_AD_SSV_ENCODING_AES_KEY must be a 43-char base64 key');
+  }
 }
 
 function getChinaDateParts(nowMs) {
@@ -126,6 +156,12 @@ function clampInt(val, min, max) {
   const n = Math.floor(Number(val));
   if (!Number.isFinite(n)) return min;
   return Math.max(min, Math.min(max, n));
+}
+
+function parseStrictInt(val, min, max) {
+  const n = Number(val);
+  if (!Number.isInteger(n) || n < min || n > max) return null;
+  return n;
 }
 
 function sanitizeNickname(raw) {
@@ -163,8 +199,7 @@ function defaultTowerTech() {
   return { bottle: 1, sun: 1, lemon: 1, windmill: 1, tesla: 1, rocket: 1 };
 }
 
-function recomputeDerivedStats(user) {
-  const st = user.levelStats || {};
+function recomputeDerivedStats(user) {  const st = user.levelStats || {};
   let stars = 0;
   let goldenCarrots = 0;
   const keys = Object.keys(st);
@@ -197,7 +232,13 @@ function createUserRecord(openId, nickname, curWeek) {
     permanentScore: 0,
     score: 0,
     lastCheckinDate: '',
+    lastAdCheckinDate: '',
     checkinStreak: 0,
+    firstSeenDate: getTodayStr(),
+    seenDates: [getTodayStr()],
+    endlessRewardDate: '',
+    endlessRewardCoinsToday: 0,
+    endlessRewardDebt: 0,
     towerTech: defaultTowerTech(),
     levelStats: {},
     claimedAchievements: [],
@@ -208,18 +249,100 @@ function createUserRecord(openId, nickname, curWeek) {
   };
 }
 
+function normalizeRequestCache(user) {
+  if (!user.recentRequests || typeof user.recentRequests !== 'object') {
+    user.recentRequests = {};
+    return false;
+  }
+  let changed = false;
+  const keys = Object.keys(user.recentRequests);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const rec = user.recentRequests[key];
+    if (!rec || typeof rec !== 'object') {
+      delete user.recentRequests[key];
+      changed = true;
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(rec, 'payload')) {
+      if (rec.payload && typeof rec.payload === 'object') {
+        if (Object.prototype.hasOwnProperty.call(rec.payload, 'user')) {
+          if (rec.payload.user && typeof rec.payload.user === 'object') rec.hadUser = true;
+          delete rec.payload.user;
+          changed = true;
+        }
+      } else {
+        rec.payload = {};
+        changed = true;
+      }
+      if (typeof rec.hadUser !== 'boolean') {
+        rec.hadUser = Boolean(rec.hadUser);
+        changed = true;
+      }
+      if (!Number.isFinite(Number(rec.ts))) {
+        rec.ts = 0;
+        changed = true;
+      }
+      continue;
+    }
+    // v2 format stored the reply object at the top level. Move it into the
+    // compact envelope without the full profile snapshot.
+    const hadUser = Boolean(rec.user && typeof rec.user === 'object');
+    const stored = Object.assign({}, rec);
+    delete stored.user;
+    user.recentRequests[key] = { status: 200, payload: stored, hadUser, ts: 0 };
+    changed = true;
+  }
+  const allKeys = Object.keys(user.recentRequests);
+  if (allKeys.length > 50) {
+    allKeys.sort((a, b) => Number(user.recentRequests[a].ts || 0) - Number(user.recentRequests[b].ts || 0));
+    for (let i = 0; i < allKeys.length - 50; i++) {
+      delete user.recentRequests[allKeys[i]];
+    }
+    changed = true;
+  }
+  return changed;
+}
+
 function normalizeUserRecord(user, curWeek) {
   if (!user.towerTech) user.towerTech = defaultTowerTech();
   if (!Array.isArray(user.unlockedSkins)) user.unlockedSkins = ['classic'];
   if (!user.levelStats || typeof user.levelStats !== 'object') user.levelStats = {};
   if (!Array.isArray(user.claimedAchievements)) user.claimedAchievements = [];
   if (!user.stats || typeof user.stats !== 'object') user.stats = { obstacles: 0, mysteryBoxes: 0, totalWins: 0 };
-  if (!user.recentRequests || typeof user.recentRequests !== 'object') user.recentRequests = {};
+  normalizeRequestCache(user);
   if (!Array.isArray(user.ledger)) user.ledger = [];
+  if (typeof user.lastCheckinDate !== 'string') user.lastCheckinDate = '';
+  if (typeof user.lastAdCheckinDate !== 'string') user.lastAdCheckinDate = '';
+  if (typeof user.firstSeenDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(user.firstSeenDate)) {
+    user.firstSeenDate = getTodayStr();
+  }
+  if (typeof user.endlessRewardDate !== 'string') user.endlessRewardDate = '';
+  if (!Number.isFinite(Number(user.endlessRewardCoinsToday))) user.endlessRewardCoinsToday = 0;
+  if (!Number.isFinite(Number(user.endlessRewardDebt))) user.endlessRewardDebt = 0;
+  user.endlessRewardDebt = Math.max(0, Math.floor(Number(user.endlessRewardDebt) || 0));
+  if (!Array.isArray(user.seenDates)) user.seenDates = [];
+  user.seenDates = user.seenDates
+    .filter((d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d))
+    .filter((d, idx, arr) => arr.indexOf(d) === idx)
+    .sort()
+    .slice(-32);
   if (typeof user.coins !== 'number') user.coins = 320;
   if (!user.weekKey) user.weekKey = curWeek;
   recomputeDerivedStats(user);
   return user;
+}
+
+function markUserSeen(user, day) {
+  if (!user || !day) return false;
+  if (!user.firstSeenDate) user.firstSeenDate = day;
+  if (!Array.isArray(user.seenDates)) user.seenDates = [];
+  if (user.seenDates[user.seenDates.length - 1] === day) return false;
+  if (user.seenDates.indexOf(day) >= 0) return false;
+  user.seenDates.push(day);
+  user.seenDates.sort();
+  if (user.seenDates.length > 32) user.seenDates = user.seenDates.slice(-32);
+  return true;
 }
 
 function sanitizeProfile(user) {
@@ -233,6 +356,7 @@ function sanitizeProfile(user) {
     goldenCarrots: user.goldenCarrots || 0,
     endlessBest: user.endlessBest || 0,
     weeklyEndlessBest: user.weeklyEndlessBest || 0,
+    endlessRewardDebt: user.endlessRewardDebt || 0,
     weekKey: user.weekKey,
     weeklyScore: user.weeklyScore || 0,
     permanentScore: user.permanentScore || 0,
@@ -264,19 +388,44 @@ function addLedger(user, type, deltaCoins, meta) {
   }
 }
 
-function getIdempotentReply(user, requestId) {
-  if (!requestId || typeof requestId !== 'string') return null;
-  const key = requestId.slice(0, 64);
-  return (user.recentRequests && user.recentRequests[key]) || null;
+function normalizeRequestId(raw) {
+  if (typeof raw !== 'string') return null;
+  const id = raw.trim();
+  if (!id || id.length > 64) return null;
+  return id;
 }
 
-function saveIdempotentReply(user, requestId, payload) {
-  if (!requestId || typeof requestId !== 'string') return;
-  const key = requestId.slice(0, 64);
+function idempotencyKey(endpoint, requestId) {
+  return `${endpoint}|${requestId}`;
+}
+
+function getIdempotentReply(user, endpoint, requestId) {
+  if (!user || !requestId || typeof requestId !== 'string') return null;
+  const rec = user.recentRequests && user.recentRequests[idempotencyKey(endpoint, requestId)];
+  if (!rec || typeof rec !== 'object') return null;
+  if (rec.payload === undefined) {
+    // Backward compatibility with the old requestId-only cache format.
+    return { status: 200, payload: rec };
+  }
+  const payload = rec.payload && typeof rec.payload === 'object' ? Object.assign({}, rec.payload) : {};
+  // Cached responses never persist the full profile; attach the current
+  // authoritative profile on replay so coins/skins never roll back.
+  if (rec.hadUser) payload.user = sanitizeProfile(user);
+  return { status: Number(rec.status) || 200, payload };
+}
+
+function saveIdempotentReply(user, endpoint, requestId, status, payload) {
+  if (!user || !requestId || typeof requestId !== 'string') return;
+  const key = idempotencyKey(endpoint, requestId);
   if (!user.recentRequests) user.recentRequests = {};
-  user.recentRequests[key] = payload;
+  const source = payload && typeof payload === 'object' ? payload : {};
+  const hasUser = Boolean(source.user && typeof source.user === 'object');
+  const storedPayload = Object.assign({}, source);
+  delete storedPayload.user;
+  user.recentRequests[key] = { status, payload: storedPayload, hadUser: hasUser, ts: Date.now() };
   const keys = Object.keys(user.recentRequests);
   if (keys.length > 50) {
+    keys.sort((a, b) => Number(user.recentRequests[a].ts || 0) - Number(user.recentRequests[b].ts || 0));
     for (let i = 0; i < keys.length - 50; i++) {
       delete user.recentRequests[keys[i]];
     }
@@ -316,7 +465,120 @@ function verifyToken(token, secret) {
   return { openId, iat: Number(iatStr), exp };
 }
 
-function defaultCode2Session(code, wxAppId, wxAppSecret) {
+function computeWxAdSignature(input, timestampArg, nonceArg, encryptArg) {
+  let token;
+  let timestamp;
+  let nonce;
+  let encrypt;
+  if (input && typeof input === 'object') {
+    token = input.token !== undefined ? input.token : input.Token;
+    timestamp = input.timestamp;
+    nonce = input.nonce;
+    encrypt = input.encrypt !== undefined ? input.encrypt : input.Encrypt;
+  } else {
+    token = input;
+    timestamp = timestampArg;
+    nonce = nonceArg;
+    encrypt = encryptArg;
+  }
+  if (token === undefined || token === null || token === '') return '';
+  if (timestamp === undefined || timestamp === null || timestamp === '') return '';
+  if (nonce === undefined || nonce === null || nonce === '') return '';
+  const parts = [String(token), String(timestamp), String(nonce)];
+  if (encrypt !== undefined && encrypt !== null && encrypt !== '') {
+    parts.push(String(encrypt));
+  }
+  parts.sort();
+  return crypto.createHash('sha256').update(parts.join('')).digest('hex');
+}
+
+// Supports both object form ({token,timestamp,nonce,encrypt,signature}) and
+// positional form (token, signature, timestamp, nonce, encrypt).
+function verifyWxAdSignature(input, signatureArg, timestampArg, nonceArg, encryptArg) {
+  let token;
+  let signature;
+  let timestamp;
+  let nonce;
+  let encrypt;
+  if (input && typeof input === 'object') {
+    token = input.token !== undefined ? input.token : input.Token;
+    signature = input.signature !== undefined ? input.signature : input.signature_;
+    timestamp = input.timestamp;
+    nonce = input.nonce;
+    encrypt = input.encrypt !== undefined ? input.encrypt : input.Encrypt;
+  } else {
+    token = input;
+    const positional = [signatureArg, timestampArg, nonceArg, encryptArg];
+    const sigIndex = positional.findIndex((v) => typeof v === 'string' && /^[0-9a-f]{64}$/i.test(v));
+    if (sigIndex >= 0) {
+      signature = positional[sigIndex];
+      const rest = positional.filter((_, idx) => idx !== sigIndex);
+      timestamp = rest[0];
+      nonce = rest[1];
+      encrypt = rest[2];
+    } else {
+      signature = signatureArg;
+      timestamp = timestampArg;
+      nonce = nonceArg;
+      encrypt = encryptArg;
+    }
+  }
+  if (typeof signature !== 'string' || !/^[0-9a-f]{64}$/i.test(signature)) return false;
+  const expected = computeWxAdSignature({ token, timestamp, nonce, encrypt });
+  if (!expected) return false;
+  const expectedBuf = Buffer.from(expected, 'hex');
+  const actualBuf = Buffer.from(signature.toLowerCase(), 'hex');
+  if (expectedBuf.length !== actualBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, actualBuf);
+}
+
+function decryptWxAdCallback(input, encodingKeyArg) {
+  let encrypt;
+  let aesKey;
+  if (input && typeof input === 'object') {
+    encrypt = input.encrypt !== undefined ? input.encrypt : input.Encrypt;
+    aesKey = input.encodingAESKey !== undefined ? input.encodingAESKey : input.aesKey;
+  } else {
+    encrypt = input;
+    aesKey = encodingKeyArg;
+  }
+  if (typeof encrypt !== 'string' || !encrypt) throw new Error('missing encrypt');
+  if (typeof aesKey !== 'string' || aesKey.length !== 43) throw new Error('invalid encodingAESKey');
+  const keyBuf = Buffer.from(`${aesKey}=`, 'base64');
+  if (keyBuf.length !== 32) throw new Error('invalid AES key length');
+  // Defensive: a base64 "+" that was not percent-encoded in a query string may
+  // arrive as a space. Valid WeChat callbacks URL-encode it, but accepting the
+  // decoded form avoids a false decrypt failure without weakening signatures.
+  const normalizedEncrypt = encrypt.replace(/ /g, '+');
+  const encrypted = Buffer.from(normalizedEncrypt, 'base64');
+  if (encrypted.length <= 16) throw new Error('invalid encrypted payload');
+  const iv = encrypted.subarray(0, 16);
+  const ciphertext = encrypted.subarray(16);
+  const decipher = crypto.createDecipheriv('aes-256-cbc', keyBuf, iv);
+  let plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  let parsed = null;
+  try {
+    parsed = JSON.parse(plain.toString('utf8'));
+  } catch (e) {
+    // Some WeChat message containers prefix 16 random bytes + a 4-byte length.
+    if (plain.length > 20) {
+      const msgLen = plain.readUInt32BE(16);
+      if (msgLen > 0 && 20 + msgLen <= plain.length) {
+        try {
+          parsed = JSON.parse(plain.subarray(20, 20 + msgLen).toString('utf8'));
+        } catch (innerErr) {
+          parsed = null;
+        }
+      }
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('invalid decrypted JSON');
+  }
+  return parsed;
+}
+
+function defaultCode2Session(code, wxAppId, wxAppSecret, timeoutMs) {
   return new Promise((resolve) => {
     if (!wxAppId || !wxAppSecret || !code) {
       resolve({ ok: false, error: 'missing credentials or code' });
@@ -327,7 +589,8 @@ function defaultCode2Session(code, wxAppId, wxAppSecret) {
       `&secret=${encodeURIComponent(wxAppSecret)}` +
       `&js_code=${encodeURIComponent(code)}` +
       '&grant_type=authorization_code';
-    const req = https.get(url, { timeout: 3500 }, (resp) => {
+    const timeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 3500;
+    const req = https.get(url, { timeout }, (resp) => {
       let body = '';
       resp.on('data', (chunk) => { body += chunk; });
       resp.on('end', () => {
@@ -363,6 +626,11 @@ function loadData(dataFile, isProd) {
         winTokens: parsed.winTokens && typeof parsed.winTokens === 'object' ? parsed.winTokens : {},
         adEvents: Array.isArray(parsed.adEvents) ? parsed.adEvents : [],
         weeklyHistory: parsed.weeklyHistory && typeof parsed.weeklyHistory === 'object' ? parsed.weeklyHistory : {},
+        adIntents: parsed.adIntents && typeof parsed.adIntents === 'object' ? parsed.adIntents : {},
+        adTransactions: parsed.adTransactions && typeof parsed.adTransactions === 'object' ? parsed.adTransactions : {},
+        levelSessions: parsed.levelSessions && typeof parsed.levelSessions === 'object' ? parsed.levelSessions : {},
+        riskEvents: Array.isArray(parsed.riskEvents) ? parsed.riskEvents : [],
+        metrics: parsed.metrics && typeof parsed.metrics === 'object' ? parsed.metrics : { days: {} },
       };
       const userIds = Object.keys(db.users);
       for (let i = 0; i < userIds.length; i++) {
@@ -387,6 +655,11 @@ function loadData(dataFile, isProd) {
     winTokens: {},
     adEvents: [],
     weeklyHistory: {},
+    adIntents: {},
+    adTransactions: {},
+    levelSessions: {},
+    riskEvents: [],
+    metrics: { days: {} },
   };
 }
 
@@ -471,10 +744,39 @@ function createAppServer(options) {
   const tokenSecret = env.TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
   const dataFile = opts.dataFile || path.join(__dirname, 'data.json');
   const wxSessionFn = opts.code2Session || defaultCode2Session;
+  const pickMs = (value, fallback) => (
+    value !== undefined && Number.isFinite(Number(value)) && Number(value) >= 0
+      ? Number(value)
+      : fallback
+  );
+  const adIntentTtlMs = pickMs(opts.adIntentTtlMs, AD_INTENT_TTL_MS);
+  const levelSessionTtlMs = pickMs(opts.levelSessionTtlMs, LEVEL_SESSION_TTL_MS);
+  const levelMinClearMs = pickMs(opts.levelMinClearMs, LEVEL_MIN_CLEAR_MS);
+  const endlessMinWaveMs = pickMs(opts.endlessMinWaveMs, ENDLESS_MIN_WAVE_MS);
+  const endlessDailyRewardCap = pickMs(opts.endlessDailyRewardCap, ENDLESS_DAILY_REWARD_CAP);
+  const runTtlMs = pickMs(opts.runTtlMs, RUN_TTL_MS);
+  const wxLoginTimeoutMs = pickMs(env.WX_LOGIN_TIMEOUT_MS, 3500) || 3500;
 
   const ipBuckets = new Map();
+  const ssvIpBuckets = new Map();
   let db = loadData(dataFile, isProd);
   let saveTimer = null;
+  const AD_INTENT_RETENTION_MS = 24 * 3600 * 1000;
+  const AD_TRANSACTION_TTL_MS = 7 * 24 * 3600 * 1000;
+
+  function trimOldestMap(map, maxEntries, tsField) {
+    if (!map || typeof map !== 'object') return;
+    const keys = Object.keys(map);
+    if (keys.length <= maxEntries) return;
+    keys.sort((a, b) => {
+      const av = Number((map[a] && map[a][tsField]) || 0);
+      const bv = Number((map[b] && map[b][tsField]) || 0);
+      return av - bv;
+    });
+    for (let i = 0; i < keys.length - maxEntries; i++) {
+      delete map[keys[i]];
+    }
+  }
 
   function pruneStaleState(nowMs) {
     const now = nowMs || Date.now();
@@ -487,10 +789,11 @@ function createAppServer(options) {
     for (let i = 0; i < runKeys.length; i++) {
       const k = runKeys[i];
       const r = db.runs[k];
-      if (!r || now > r.expiresAt || (r.status === 'finished' && now - (r.finishedAt || now) > RUN_TTL_MS)) {
+      if (!r || now > r.expiresAt || (r.status !== 'active' && now - (r.finishedAt || r.createdAt || now) > runTtlMs)) {
         delete db.runs[k];
       }
     }
+    trimOldestMap(db.runs, MAX_RUNS, 'createdAt');
     const winKeys = Object.keys(db.winTokens || {});
     for (let i = 0; i < winKeys.length; i++) {
       const k = winKeys[i];
@@ -499,6 +802,137 @@ function createAppServer(options) {
         delete db.winTokens[k];
       }
     }
+    const adIntentKeys = Object.keys(db.adIntents || {});
+    for (let i = 0; i < adIntentKeys.length; i++) {
+      const k = adIntentKeys[i];
+      const intent = db.adIntents[k];
+      if (!intent) {
+        delete db.adIntents[k];
+        continue;
+      }
+      if (intent.status === 'pending' && now > intent.expiresAt) {
+        delete db.adIntents[k];
+        continue;
+      }
+      if (now > intent.expiresAt + AD_INTENT_RETENTION_MS) {
+        delete db.adIntents[k];
+      }
+    }
+    trimOldestMap(db.adIntents, MAX_AD_INTENTS, 'createdAt');
+    const txnKeys = Object.keys(db.adTransactions || {});
+    for (let i = 0; i < txnKeys.length; i++) {
+      const k = txnKeys[i];
+      const txn = db.adTransactions[k];
+      if (!txn || now - (txn.ts || 0) > AD_TRANSACTION_TTL_MS) {
+        delete db.adTransactions[k];
+      }
+    }
+    trimOldestMap(db.adTransactions, MAX_AD_TRANSACTIONS, 'ts');
+    const sessionKeys = Object.keys(db.levelSessions || {});
+    for (let i = 0; i < sessionKeys.length; i++) {
+      const k = sessionKeys[i];
+      const session = db.levelSessions[k];
+      if (!session || now > session.expiresAt) {
+        delete db.levelSessions[k];
+      }
+    }
+    trimOldestMap(db.levelSessions, MAX_LEVEL_SESSIONS, 'startedAt');
+    if (Array.isArray(db.riskEvents) && db.riskEvents.length > MAX_RISK_EVENTS) {
+      db.riskEvents = db.riskEvents.slice(-MAX_RISK_EVENTS);
+    }
+    if (Array.isArray(db.adEvents) && db.adEvents.length > 500) {
+      db.adEvents = db.adEvents.slice(-500);
+    }
+    if (db.metrics && db.metrics.days && typeof db.metrics.days === 'object') {
+      const cutoffDay = getTodayStr(now - 35 * 86400000);
+      const metricDays = Object.keys(db.metrics.days);
+      for (let i = 0; i < metricDays.length; i++) {
+        if (metricDays[i] < cutoffDay) delete db.metrics.days[metricDays[i]];
+      }
+    }
+  }
+
+  function logRiskEvent(type, openId, meta, options) {
+    if (!Array.isArray(db.riskEvents)) db.riskEvents = [];
+    const safeMeta = {};
+    if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+      const metaKeys = Object.keys(meta);
+      for (let i = 0; i < metaKeys.length; i++) {
+        const key = String(metaKeys[i]).slice(0, 32);
+        const value = meta[metaKeys[i]];
+        if (typeof value === 'number' && Number.isFinite(value)) safeMeta[key] = value;
+        else if (typeof value === 'boolean') safeMeta[key] = value;
+        else if (typeof value === 'string') safeMeta[key] = value.slice(0, 32);
+      }
+    }
+    db.riskEvents.push({
+      type: String(type || 'unknown').slice(0, 64),
+      playerId: openId ? toPublicPlayerId(openId) : '',
+      meta: safeMeta,
+      ts: Date.now(),
+    });
+    if (db.riskEvents.length > MAX_RISK_EVENTS) {
+      db.riskEvents = db.riskEvents.slice(-MAX_RISK_EVENTS);
+    }
+    // Public unauthenticated SSV noise must not trigger whole-database sync writes.
+    // Those entries remain in memory (still visible to the next legitimate save).
+    if (!options || options.persist !== false) scheduleSave();
+  }
+
+  function getMetricsDay(day) {
+    if (!db.metrics || typeof db.metrics !== 'object') db.metrics = { days: {} };
+    if (!db.metrics.days || typeof db.metrics.days !== 'object') db.metrics.days = {};
+    let rec = db.metrics.days[day];
+    if (!rec || typeof rec !== 'object') {
+      rec = {
+        adEvents: {},
+        adIntents: {},
+        ssvRewards: {},
+        ssvCoins: {},
+        levelStarts: {},
+        levelClears: {},
+        levelFirstClears: {},
+        levelFails: {},
+        levelPlayMs: {},
+        endlessStarts: {},
+        endlessFinishes: {},
+        endlessRewardCoins: {},
+      };
+      db.metrics.days[day] = rec;
+    }
+    return rec;
+  }
+
+  function bumpMetric(day, bucket, key, amount) {
+    const rec = getMetricsDay(day);
+    if (!rec[bucket] || typeof rec[bucket] !== 'object') rec[bucket] = {};
+    const k = String(key).slice(0, 64);
+    const delta = Number.isFinite(Number(amount)) ? Number(amount) : 1;
+    rec[bucket][k] = (Number(rec[bucket][k]) || 0) + delta;
+  }
+
+  /**
+   * Pay down confirmed-but-unpaid endless rewards (from daily-cap overflow) on
+   * later launches/profile reads, up to each day's cap. No replay required.
+   */
+  function settleEndlessDebt(user, now) {
+    if (!user) return 0;
+    const day = getTodayStr(now);
+    if (user.endlessRewardDate !== day) {
+      user.endlessRewardDate = day;
+      user.endlessRewardCoinsToday = 0;
+    }
+    const debt = Math.max(0, Math.floor(Number(user.endlessRewardDebt) || 0));
+    if (debt <= 0) return 0;
+    const used = Math.max(0, Math.floor(Number(user.endlessRewardCoinsToday) || 0));
+    const pay = Math.min(debt, Math.max(0, endlessDailyRewardCap - used));
+    if (pay <= 0) return 0;
+    user.endlessRewardDebt = debt - pay;
+    user.endlessRewardCoinsToday = used + pay;
+    user.coins = (Number(user.coins) || 0) + pay;
+    user.updatedAt = now;
+    addLedger(user, 'endless_debt_payout', pay, {});
+    return pay;
   }
 
   function flushSaveSync() {
@@ -536,6 +970,22 @@ function createAppServer(options) {
     }
     rec.count += 1;
     return rec.count <= RATE_LIMIT_MAX_REQ;
+  }
+
+  function checkSsvRateLimit(ip) {
+    const now = Date.now();
+    const rec = ssvIpBuckets.get(ip);
+    if (!rec || now - rec.start > SSV_RATE_LIMIT_WINDOW_MS) {
+      if (ssvIpBuckets.size > 1000) {
+        for (const [key, value] of ssvIpBuckets.entries()) {
+          if (now - value.start > SSV_RATE_LIMIT_WINDOW_MS) ssvIpBuckets.delete(key);
+        }
+      }
+      ssvIpBuckets.set(ip, { start: now, count: 1 });
+      return true;
+    }
+    rec.count += 1;
+    return rec.count <= SSV_RATE_LIMIT_MAX_REQ;
   }
 
   function ensureWeeklyRolloverAll(curWeek) {
@@ -594,9 +1044,208 @@ function createAppServer(options) {
     return { openId: verified.openId, user, tokenClaims: verified };
   }
 
+  function handleWxAdSsv(res, urlObj) {
+    const now = Date.now();
+    const token = String(env.WX_AD_SSV_TOKEN || '');
+    const aesKey = String(env.WX_AD_SSV_ENCODING_AES_KEY || '');
+    const signature = urlObj.searchParams.get('signature') || '';
+    const timestamp = urlObj.searchParams.get('timestamp') || '';
+    const nonce = urlObj.searchParams.get('nonce') || '';
+    const echostr = urlObj.searchParams.get('echostr');
+    let encrypt = urlObj.searchParams.get('encrypt');
+    if (encrypt) encrypt = encrypt.replace(/ /g, '+');
+
+    if (echostr !== null) {
+      if (!token) {
+        sendJson(res, 503, { ok: false, code: 'SSV_NOT_CONFIGURED', error: 'ad SSV is not configured' });
+        return;
+      }
+      if (!verifyWxAdSignature({ token, timestamp, nonce, signature })) {
+        bumpMetric(getTodayStr(now), 'ssvRejects', 'invalid_signature_echostr', 1);
+        sendJson(res, 403, { ok: false, code: 'INVALID_SIGNATURE', error: 'invalid signature' });
+        return;
+      }
+      sendJson(res, 200, { echostr });
+      return;
+    }
+
+    if (!encrypt) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_SSV_REQUEST', error: 'missing echostr or encrypt' });
+      return;
+    }
+    if (!token || !aesKey) {
+      bumpMetric(getTodayStr(now), 'ssvRejects', 'not_configured', 1);
+      sendJson(res, 403, { ok: false, code: 'INVALID_SIGNATURE', error: 'invalid signature' });
+      return;
+    }
+    if (!verifyWxAdSignature({ token, timestamp, nonce, encrypt, signature })) {
+      bumpMetric(getTodayStr(now), 'ssvRejects', 'invalid_signature', 1);
+      sendJson(res, 403, { ok: false, code: 'INVALID_SIGNATURE', error: 'invalid signature' });
+      return;
+    }
+
+    let payload;
+    try {
+      payload = decryptWxAdCallback(encrypt, aesKey);
+    } catch (e) {
+      bumpMetric(getTodayStr(now), 'ssvRejects', 'decrypt_failed', 1);
+      sendJson(res, 200, { is_valid: false });
+      return;
+    }
+
+    // Only authenticated callbacks pay the cost of full stale-state pruning.
+    pruneStaleState(now);
+
+    const transactionId = String(payload.transaction_id || '').trim().slice(0, 128);
+    const callbackOpenId = String(payload.user_id || '').trim();
+    const placement = String(payload.reward_item || '').trim();
+    const intentId = String(payload.custom_data || '').trim();
+    const rewardAmountRaw = payload.reward_amount;
+    const rewardAmount = Number(rewardAmountRaw);
+    if (
+      !transactionId ||
+      !placement ||
+      !intentId ||
+      (rewardAmountRaw !== undefined && (!Number.isFinite(rewardAmount) || rewardAmount <= 0))
+    ) {
+      bumpMetric(getTodayStr(now), 'ssvRejects', 'invalid_payload', 1);
+      sendJson(res, 200, { is_valid: false });
+      return;
+    }
+    if (!db.adTransactions || typeof db.adTransactions !== 'object') db.adTransactions = {};
+    const priorTransaction = db.adTransactions[transactionId];
+    if (priorTransaction) {
+      // A retry of an already-processed callback must be acknowledged as valid
+      // (idempotent success) so WeChat stops retrying, but it must never pay
+      // again. Reusing a transaction id against a different intent is rejected.
+      const sameIntent = priorTransaction.intentId === intentId;
+      bumpMetric(getTodayStr(now), 'ssvRejects', sameIntent ? 'duplicate_same' : 'duplicate_other', 1);
+      sendJson(res, 200, { is_valid: sameIntent });
+      return;
+    }
+
+    // Official docs do not guarantee that callback user_id maps cleanly onto the
+    // mini-game openid. The server-issued, user-bound intent is the source of truth.
+    const intent = db.adIntents && db.adIntents[intentId];
+    if (
+      !intent ||
+      intent.placement !== placement ||
+      intent.status !== 'pending' ||
+      now > intent.expiresAt
+    ) {
+      bumpMetric(getTodayStr(now), 'ssvRejects', 'intent_invalid', 1);
+      sendJson(res, 200, { is_valid: false });
+      return;
+    }
+    const ownerOpenId = intent.openId;
+    if (callbackOpenId && callbackOpenId !== ownerOpenId) {
+      logRiskEvent('ssv_callback_user_mismatch', ownerOpenId, { placement });
+      // Keep processing: attribution is anchored by custom_data=intentId.
+    }
+    const user = ownerOpenId ? db.users[ownerOpenId] : null;
+    if (!user) {
+      logRiskEvent('ssv_user_missing', ownerOpenId || '', { placement }, { persist: false });
+      sendJson(res, 200, { is_valid: false });
+      return;
+    }
+    normalizeUserRecord(user, getWeekKey(now));
+
+    let grantedCoins = 0;
+    let totalCoins = 0;
+    if (placement === 'daily_checkin_3x') {
+      const today = getTodayStr(now);
+      if (user.lastAdCheckinDate === today) {
+        bumpMetric(getTodayStr(now), 'ssvRejects', 'daily_ad_checkin_duplicate', 1);
+        sendJson(res, 200, { is_valid: false });
+        return;
+      }
+      if (user.lastCheckinDate === today) {
+        // Normal 100-coin checkin was already claimed; the ad reward only tops it up to 300.
+        grantedCoins = 200;
+      } else {
+        grantedCoins = 300;
+        user.lastCheckinDate = today;
+        user.checkinStreak = (user.checkinStreak || 0) + 1;
+      }
+      totalCoins = 300;
+      user.lastAdCheckinDate = today;
+      user.coins += grantedCoins;
+      intent.rewardDay = today;
+      addLedger(user, 'daily_checkin', grantedCoins, { withAd: true, today });
+    } else if (placement === 'win_double_coins') {
+      const wt = intent.winToken && db.winTokens ? db.winTokens[intent.winToken] : null;
+      if (!wt || wt.openId !== ownerOpenId || wt.claimed || now > wt.expiresAt) {
+        bumpMetric(getTodayStr(now), 'ssvRejects', 'win_token_invalid', 1);
+        sendJson(res, 200, { is_valid: false });
+        return;
+      }
+      grantedCoins = Number(wt.rewardCoins) || 0;
+      if (grantedCoins <= 0) {
+        sendJson(res, 200, { is_valid: false });
+        return;
+      }
+      totalCoins = grantedCoins;
+      wt.claimed = true;
+      wt.claimedAt = now;
+      wt.adIntentId = intentId;
+      user.coins += grantedCoins;
+      addLedger(user, 'win_double_coins', grantedCoins, { levelId: wt.levelId || 0 });
+    } else {
+      sendJson(res, 200, { is_valid: false });
+      return;
+    }
+
+    const rewardDay = getTodayStr(now);
+    bumpMetric(rewardDay, 'ssvRewards', placement, 1);
+    bumpMetric(rewardDay, 'ssvCoins', placement, grantedCoins);
+
+    intent.status = 'completed';
+    intent.completedAt = now;
+    intent.transactionId = transactionId;
+    intent.grantedCoins = grantedCoins;
+    intent.totalCoins = totalCoins;
+    db.adTransactions[transactionId] = {
+      transactionId,
+      intentId,
+      openId: ownerOpenId,
+      callbackUserIdPresent: Boolean(callbackOpenId),
+      placement,
+      ts: now,
+      createdAt: now,
+    };
+    user.updatedAt = now;
+    scheduleSave();
+    sendJson(res, 200, { is_valid: true });
+  }
+
   const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') {
       sendJson(res, 204, {});
+      return;
+    }
+
+    const urlObj = new URL(req.url, `http://127.0.0.1:${port}`);
+    const pathname = urlObj.pathname;
+
+    // WeChat reward-callback verification must be reachable without auth and must not
+    // consume the global IP rate-limit bucket.
+    if (req.method === 'GET' && pathname === '/api/ad/ssv') {
+      const ssvIp = (req.socket && req.socket.remoteAddress) || 'unknown';
+      if (!checkSsvRateLimit(ssvIp)) {
+        sendJson(res, 429, { ok: false, error: 'rate limit exceeded' });
+        return;
+      }
+      try {
+        // This path is deliberately fully synchronous so WeChat's ~1s timeout is respected.
+        handleWxAdSsv(res, urlObj);
+      } catch (e) {
+        console.error('[CarrotTD] SSV callback internal error:', e && e.message ? e.message : e);
+        if (!res.headersSent) {
+          sendJson(res, 500, { ok: false, code: 'SSV_INTERNAL_ERROR', error: 'internal error, retry later' });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      }
       return;
     }
 
@@ -606,10 +1255,9 @@ function createAppServer(options) {
       return;
     }
 
-    const urlObj = new URL(req.url, `http://127.0.0.1:${port}`);
-    const pathname = urlObj.pathname;
     const curWeek = getWeekKey();
     ensureWeeklyRolloverAll(curWeek);
+    pruneStaleState(Date.now());
 
     if (req.method === 'GET' && pathname === '/api/config') {
       sendJson(res, 200, {
@@ -627,6 +1275,11 @@ function createAppServer(options) {
           rewardDoubleMultiplier: 2,
           dailyCheckinCoins: 100,
           dailyAdCheckinCoins: 300,
+          dailyRewardedLimit: 20,
+          dailyInterstitialLimit: 3,
+          interstitialRewardedSuppressSec: 90,
+          newUserProtectHours: 24,
+          ssvRequired: true,
         },
       });
       return;
@@ -638,6 +1291,8 @@ function createAppServer(options) {
         sendJson(res, 401, { ok: false, error: 'unauthorized' });
         return;
       }
+      if (markUserSeen(auth.user, getTodayStr())) scheduleSave();
+      if (settleEndlessDebt(auth.user, Date.now()) > 0) scheduleSave();
       sendJson(res, 200, { ok: true, user: sanitizeProfile(auth.user), today: getTodayStr(), weekKey: curWeek });
       return;
     }
@@ -713,7 +1368,7 @@ function createAppServer(options) {
 
       if (hasWxSecret) {
         if (body.code) {
-          const wxRes = await wxSessionFn(String(body.code).trim(), wxAppId, wxAppSecret);
+          const wxRes = await wxSessionFn(String(body.code).trim(), wxAppId, wxAppSecret, wxLoginTimeoutMs);
           if (!wxRes.ok || !wxRes.openid) {
             sendJson(res, 401, { ok: false, error: 'wechat code2Session failed', errcode: wxRes.errcode });
             return;
@@ -745,6 +1400,8 @@ function createAppServer(options) {
         if (body.nickname) u.nickname = nickname;
         u.updatedAt = Date.now();
       }
+      markUserSeen(db.users[openId], getTodayStr());
+      settleEndlessDebt(db.users[openId], Date.now());
       scheduleSave();
       const token = signToken(openId, tokenSecret);
       sendJson(res, 200, {
@@ -775,91 +1432,461 @@ function createAppServer(options) {
       return;
     }
     const user = normalizeUserRecord(auth.user, curWeek);
+    if (markUserSeen(user, getTodayStr())) scheduleSave();
 
-    if (pathname === '/api/level/complete') {
-      const cached = getIdempotentReply(user, body.requestId);
+    if (pathname === '/api/ad/intent') {
+      const requestId = normalizeRequestId(body.requestId);
+      if (!requestId) {
+        sendJson(res, 400, { ok: false, code: 'REQUEST_ID_REQUIRED', error: 'requestId is required' });
+        return;
+      }
+      const cached = getIdempotentReply(user, pathname, requestId);
       if (cached) {
-        sendJson(res, 200, cached);
+        sendJson(res, cached.status, cached.payload);
+        return;
+      }
+      const placement = String(body.placement || '').trim();
+      if (!SSV_PLACEMENTS.has(placement)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_AD_PLACEMENT', error: 'placement is not eligible for server-side reward verification' });
+        return;
+      }
+      const now = Date.now();
+      const today = getTodayStr(now);
+      if (placement === 'daily_checkin_3x' && user.lastAdCheckinDate === today) {
+        sendJson(res, 429, { ok: false, code: 'AD_REWARD_ALREADY_GRANTED', error: 'daily ad check-in reward already granted' });
         return;
       }
 
-      const levelId = clampInt(body.levelId, 0, 24);
-      if (levelId < 1 || levelId > 24) {
-        sendJson(res, 400, { ok: false, error: 'invalid levelId' });
+      if (!db.adIntents || typeof db.adIntents !== 'object') db.adIntents = {};
+      const existingKeys = Object.keys(db.adIntents);
+      let dailyCount = 0;
+      const activeIntents = [];
+      for (let i = 0; i < existingKeys.length; i++) {
+        const it = db.adIntents[existingKeys[i]];
+        if (!it || it.openId !== auth.openId || it.placement !== placement) continue;
+        if (it.createdDay === today) dailyCount += 1;
+        if (it.status === 'pending') activeIntents.push(it);
+      }
+      const dailyLimit = AD_INTENT_DAILY_LIMITS[placement] || 1;
+      if (dailyCount >= dailyLimit) {
+        logRiskEvent('ad_intent_daily_limit', auth.openId, { placement, dailyCount });
+        sendJson(res, 429, { ok: false, code: 'AD_INTENT_DAILY_LIMIT', error: 'daily ad intent limit reached' });
+        return;
+      }
+
+      let winToken = '';
+      if (placement === 'win_double_coins') {
+        winToken = typeof body.winToken === 'string' ? body.winToken.trim() : '';
+        if (!winToken) {
+          sendJson(res, 400, { ok: false, code: 'WIN_TOKEN_REQUIRED', error: 'winToken is required for win_double_coins' });
+          return;
+        }
+        const wt = db.winTokens ? db.winTokens[winToken] : null;
+        if (!wt) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_WIN_TOKEN', error: 'invalid winToken' });
+          return;
+        }
+        if (wt.openId !== auth.openId) {
+          logRiskEvent('ad_intent_cross_user', auth.openId, { placement });
+          sendJson(res, 403, { ok: false, code: 'WIN_TOKEN_FORBIDDEN', error: 'winToken belongs to another user' });
+          return;
+        }
+        if (wt.claimed || now > wt.expiresAt) {
+          sendJson(res, 400, { ok: false, code: 'WIN_TOKEN_UNAVAILABLE', error: 'winToken is already used or expired' });
+          return;
+        }
+      }
+
+      // A new intent for the same user+placement supersedes any still-pending one.
+      for (let i = 0; i < activeIntents.length; i++) {
+        activeIntents[i].status = 'superseded';
+        activeIntents[i].supersededAt = now;
+      }
+
+      const intentId = crypto.randomBytes(16).toString('hex');
+      const expiresAt = now + adIntentTtlMs;
+      db.adIntents[intentId] = {
+        intentId,
+        openId: auth.openId,
+        placement,
+        winToken,
+        createdDay: today,
+        createdAt: now,
+        expiresAt,
+        status: 'pending',
+        transactionId: '',
+        grantedCoins: 0,
+      };
+      const reply = {
+        ok: true,
+        intentId,
+        placement,
+        expiresAt,
+        ssvRequired: true,
+      };
+      saveIdempotentReply(user, pathname, requestId, 200, reply);
+      bumpMetric(today, 'adIntents', placement, 1);
+      scheduleSave();
+      sendJson(res, 200, reply);
+      return;
+    }
+
+    if (pathname === '/api/level/start') {
+      let requestId = '';
+      if (body.requestId !== undefined) {
+        requestId = normalizeRequestId(body.requestId);
+        if (!requestId) {
+          sendJson(res, 400, { ok: false, code: 'REQUEST_ID_INVALID', error: 'invalid requestId' });
+          return;
+        }
+      }
+      if (requestId) {
+        const cached = getIdempotentReply(user, pathname, requestId);
+        if (cached) {
+          sendJson(res, cached.status, cached.payload);
+          return;
+        }
+      }
+      const levelId = parseStrictInt(body.levelId, 1, 24);
+      if (levelId === null) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_LEVEL_ID', error: 'levelId must be an integer from 1 to 24' });
         return;
       }
       if (levelId > 1) {
         const prevLevel = user.levelStats[String(levelId - 1)];
         if (!prevLevel || !prevLevel.cleared) {
-          sendJson(res, 403, { ok: false, error: 'previous level not cleared' });
+          sendJson(res, 403, { ok: false, code: 'PREVIOUS_LEVEL_NOT_CLEARED', error: 'previous level not cleared' });
+          return;
+        }
+      }
+      const now = Date.now();
+      if (!db.levelSessions || typeof db.levelSessions !== 'object') db.levelSessions = {};
+      const sessionKeys = Object.keys(db.levelSessions);
+      for (let i = 0; i < sessionKeys.length; i++) {
+        const s = db.levelSessions[sessionKeys[i]];
+        if (s && s.openId === auth.openId && s.levelId === levelId && s.status === 'active') {
+          s.status = 'superseded';
+          s.supersededAt = now;
+        }
+      }
+      const levelToken = crypto.randomBytes(24).toString('hex');
+      const startedAt = now;
+      const expiresAt = now + levelSessionTtlMs;
+      db.levelSessions[levelToken] = {
+        levelToken,
+        openId: auth.openId,
+        levelId,
+        status: 'active',
+        startedAt,
+        expiresAt,
+        requestId: requestId || '',
+      };
+      const reply = {
+        ok: true,
+        levelId,
+        levelToken,
+        startedAt,
+        expiresAt,
+      };
+      if (requestId) saveIdempotentReply(user, pathname, requestId, 200, reply);
+      bumpMetric(getTodayStr(now), 'levelStarts', levelId, 1);
+      scheduleSave();
+      sendJson(res, 200, reply);
+      return;
+    }
+
+    if (pathname === '/api/level/complete') {
+      const requestId = normalizeRequestId(body.requestId);
+      if (!requestId) {
+        sendJson(res, 400, { ok: false, code: 'REQUEST_ID_REQUIRED', error: 'requestId is required' });
+        return;
+      }
+      const cached = getIdempotentReply(user, pathname, requestId);
+      if (cached) {
+        sendJson(res, cached.status, cached.payload);
+        return;
+      }
+
+      const now = Date.now();
+      const levelToken = typeof body.levelToken === 'string' ? body.levelToken.trim() : '';
+      if (!levelToken) {
+        logRiskEvent('level_without_session', auth.openId, {});
+        sendJson(res, 400, { ok: false, code: 'LEVEL_SESSION_REQUIRED', error: 'levelToken is required' });
+        return;
+      }
+      const session = db.levelSessions ? db.levelSessions[levelToken] : null;
+      if (!session) {
+        logRiskEvent('level_session_invalid', auth.openId, {});
+        sendJson(res, 400, { ok: false, code: 'LEVEL_SESSION_INVALID', error: 'invalid or expired level session' });
+        return;
+      }
+      if (session.openId !== auth.openId) {
+        logRiskEvent('level_session_cross_user', auth.openId, {});
+        sendJson(res, 403, { ok: false, code: 'LEVEL_SESSION_FORBIDDEN', error: 'level session belongs to another user' });
+        return;
+      }
+      if (session.status === 'completed') {
+        if (session.requestId === requestId && session.result) {
+          sendJson(res, 200, Object.assign({}, session.result, { user: sanitizeProfile(user) }));
+          return;
+        }
+        logRiskEvent('level_session_replay', auth.openId, { levelId: session.levelId });
+        sendJson(res, 400, { ok: false, code: 'LEVEL_SESSION_USED', error: 'level session already consumed' });
+        return;
+      }
+      if (session.status !== 'active') {
+        logRiskEvent('level_session_inactive', auth.openId, { levelId: session.levelId });
+        sendJson(res, 400, { ok: false, code: 'LEVEL_SESSION_INVALID', error: 'level session is no longer active' });
+        return;
+      }
+      if (now > session.expiresAt) {
+        logRiskEvent('level_session_expired', auth.openId, { levelId: session.levelId });
+        sendJson(res, 400, { ok: false, code: 'LEVEL_SESSION_EXPIRED', error: 'level session expired' });
+        return;
+      }
+      if (now - session.startedAt < levelMinClearMs) {
+        const retryAfterMs = Math.max(1, levelMinClearMs - (now - session.startedAt));
+        logRiskEvent('level_too_fast', auth.openId, { levelId: session.levelId, elapsedMs: now - session.startedAt });
+        sendJson(res, 425, {
+          ok: false,
+          code: 'LEVEL_TOO_FAST',
+          error: 'level completion submitted too quickly',
+          retryAfterMs,
+        });
+        return;
+      }
+
+      const levelId = parseStrictInt(body.levelId, 1, 24);
+      if (levelId === null) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_LEVEL_ID', error: 'levelId must be an integer from 1 to 24' });
+        return;
+      }
+      if (session.levelId !== levelId) {
+        logRiskEvent('level_session_level_mismatch', auth.openId, { levelId, sessionLevelId: session.levelId });
+        sendJson(res, 400, { ok: false, code: 'LEVEL_MISMATCH', error: 'levelId does not match the issued session' });
+        return;
+      }
+      if (levelId > 1) {
+        const prevLevel = user.levelStats[String(levelId - 1)];
+        if (!prevLevel || !prevLevel.cleared) {
+          sendJson(res, 403, { ok: false, code: 'PREVIOUS_LEVEL_NOT_CLEARED', error: 'previous level not cleared' });
           return;
         }
       }
 
-      const goldenCarrot = Boolean(body.goldenCarrot);
-      const allClear = Boolean(body.allClear);
-      const stars = goldenCarrot ? 3 : clampInt(body.stars, 1, 3);
+      const stars = parseStrictInt(body.stars, 1, 3);
+      if (stars === null) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_STARS', error: 'stars must be an integer from 1 to 3' });
+        return;
+      }
+      const goldenCarrot = body.goldenCarrot === true;
+      if (goldenCarrot !== (stars === 3)) {
+        logRiskEvent('level_invalid_result_combination', auth.openId, { levelId, stars, goldenCarrot });
+        sendJson(res, 400, {
+          ok: false,
+          code: 'INVALID_STAR_GOLDEN_COMBINATION',
+          error: 'goldenCarrot must be true exactly when stars is 3',
+        });
+        return;
+      }
+      const allClear = body.allClear === true;
+      if (allClear && stars < 3) {
+        // The server cannot reconstruct real gameplay; keep a risk signal for review.
+        logRiskEvent('level_allclear_low_stars', auth.openId, { levelId, stars });
+      }
+
       const key = String(levelId);
       const prevStat = user.levelStats[key];
       const alreadyCleared = Boolean(prevStat && prevStat.cleared);
-      const baseCoins = 120 + stars * 40 + (allClear ? 60 : 0);
-      const rewardCoins = alreadyCleared ? Math.round(baseCoins * 0.5) : baseCoins;
-
+      const rewardCoins = alreadyCleared ? 0 : 120 + stars * 40 + (allClear ? 60 : 0);
       user.levelStats[key] = {
         cleared: true,
         stars: Math.max((prevStat && prevStat.stars) || 0, stars),
         goldenCarrot: Boolean((prevStat && prevStat.goldenCarrot) || goldenCarrot),
         allClear: Boolean((prevStat && prevStat.allClear) || allClear),
       };
-      user.stats.totalWins = (user.stats.totalWins || 0) + 1;
-      user.stats.obstacles = (user.stats.obstacles || 0) + clampInt(body.obstaclesCleared || 0, 0, 30);
-      user.stats.mysteryBoxes = (user.stats.mysteryBoxes || 0) + clampInt(body.mysteryBoxesCleared || 0, 0, 8);
-      user.coins += rewardCoins;
-      user.updatedAt = Date.now();
+
+      let winToken = null;
+      if (!alreadyCleared) {
+        user.stats.totalWins = (user.stats.totalWins || 0) + 1;
+        user.stats.obstacles = (user.stats.obstacles || 0) + clampInt(body.obstaclesCleared || 0, 0, 30);
+        user.stats.mysteryBoxes = (user.stats.mysteryBoxes || 0) + clampInt(body.mysteryBoxesCleared || 0, 0, 8);
+        user.coins += rewardCoins;
+        addLedger(user, 'level_complete', rewardCoins, { levelId, stars, goldenCarrot, allClear });
+        winToken = crypto.randomBytes(16).toString('hex');
+        if (!db.winTokens || typeof db.winTokens !== 'object') db.winTokens = {};
+        db.winTokens[winToken] = {
+          openId: auth.openId,
+          levelId,
+          rewardCoins,
+          claimed: false,
+          createdAt: now,
+          expiresAt: now + WIN_TOKEN_TTL_MS,
+        };
+      }
+      user.updatedAt = now;
       recomputeDerivedStats(user);
-      addLedger(user, 'level_complete', rewardCoins, { levelId, stars, goldenCarrot, allClear });
-
-      const winToken = crypto.randomBytes(12).toString('hex');
-      db.winTokens[winToken] = {
-        openId: auth.openId,
+      const reply = {
+        ok: true,
+        firstClear: !alreadyCleared,
         rewardCoins,
-        claimed: false,
-        expiresAt: Date.now() + 10 * 60 * 1000,
+        winToken,
+        levelId,
+        stars,
+        goldenCarrot,
+        allClear,
+        user: sanitizeProfile(user),
       };
+      session.status = 'completed';
+      session.completedAt = now;
+      session.requestId = requestId;
+      session.result = Object.assign({}, reply);
+      delete session.result.user;
+      const clearDay = getTodayStr(now);
+      bumpMetric(clearDay, 'levelClears', levelId, 1);
+      if (!alreadyCleared) bumpMetric(clearDay, 'levelFirstClears', levelId, 1);
+      bumpMetric(clearDay, 'levelPlayMs', levelId, Math.max(0, now - session.startedAt));
+      saveIdempotentReply(user, pathname, requestId, 200, reply);
+      scheduleSave();
+      sendJson(res, 200, reply);
+      return;
+    }
 
-      const reply = { ok: true, rewardCoins, winToken, user: sanitizeProfile(user) };
-      saveIdempotentReply(user, body.requestId, reply);
+    if (pathname === '/api/level/fail') {
+      const requestId = normalizeRequestId(body.requestId);
+      if (!requestId) {
+        sendJson(res, 400, { ok: false, code: 'REQUEST_ID_REQUIRED', error: 'requestId is required' });
+        return;
+      }
+      const cached = getIdempotentReply(user, pathname, requestId);
+      if (cached) {
+        sendJson(res, cached.status, cached.payload);
+        return;
+      }
+      const levelToken = typeof body.levelToken === 'string' ? body.levelToken.trim() : '';
+      const session = levelToken && db.levelSessions ? db.levelSessions[levelToken] : null;
+      if (!session) {
+        sendJson(res, 400, { ok: false, code: 'LEVEL_SESSION_INVALID', error: 'invalid level session' });
+        return;
+      }
+      if (session.openId !== auth.openId) {
+        logRiskEvent('level_fail_cross_user', auth.openId, {});
+        sendJson(res, 403, { ok: false, code: 'LEVEL_SESSION_FORBIDDEN', error: 'level session belongs to another user' });
+        return;
+      }
+      if (session.status === 'failed' && session.requestId === requestId && session.result) {
+        sendJson(res, 200, session.result);
+        return;
+      }
+      if (session.status === 'failed' || session.status === 'completed' || session.status === 'superseded') {
+        sendJson(res, 400, { ok: false, code: 'LEVEL_SESSION_INACTIVE', error: 'level session already settled' });
+        return;
+      }
+      const now = Date.now();
+      session.status = 'failed';
+      session.failedAt = now;
+      session.requestId = requestId;
+      const day = getTodayStr(now);
+      bumpMetric(day, 'levelFails', session.levelId, 1);
+      bumpMetric(day, 'levelPlayMs', session.levelId, Math.max(0, now - session.startedAt));
+      const reply = { ok: true, levelId: session.levelId };
+      session.result = reply;
+      saveIdempotentReply(user, pathname, requestId, 200, reply);
       scheduleSave();
       sendJson(res, 200, reply);
       return;
     }
 
     if (pathname === '/api/level/double') {
-      const cached = getIdempotentReply(user, body.requestId);
+      const requestId = normalizeRequestId(body.requestId);
+      if (!requestId) {
+        sendJson(res, 400, { ok: false, code: 'REQUEST_ID_REQUIRED', error: 'requestId is required' });
+        return;
+      }
+      const cached = getIdempotentReply(user, pathname, requestId);
       if (cached) {
-        sendJson(res, 200, cached);
+        sendJson(res, cached.status, cached.payload);
         return;
       }
-      const wt = typeof body.winToken === 'string' ? db.winTokens[body.winToken] : null;
-      if (!wt || wt.openId !== auth.openId || wt.claimed || Date.now() > wt.expiresAt) {
-        sendJson(res, 400, { ok: false, error: 'invalid or used winToken' });
+      const winTokenStr = typeof body.winToken === 'string' ? body.winToken.trim() : '';
+      const adIntentId = typeof body.adIntentId === 'string' ? body.adIntentId.trim() : '';
+      if (!adIntentId) {
+        sendJson(res, 400, { ok: false, code: 'AD_PROOF_REQUIRED', error: 'verified ad proof is required' });
         return;
       }
-      wt.claimed = true;
-      user.coins += wt.rewardCoins;
-      user.updatedAt = Date.now();
-      addLedger(user, 'win_double_coins', wt.rewardCoins, { winToken: body.winToken });
-      const reply = { ok: true, bonusCoins: wt.rewardCoins, user: sanitizeProfile(user) };
-      saveIdempotentReply(user, body.requestId, reply);
+      if (!winTokenStr) {
+        sendJson(res, 400, { ok: false, code: 'WIN_TOKEN_REQUIRED', error: 'winToken is required' });
+        return;
+      }
+      const wt = db.winTokens ? db.winTokens[winTokenStr] : null;
+      if (!wt) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_WIN_TOKEN', error: 'invalid winToken' });
+        return;
+      }
+      if (wt.openId !== auth.openId) {
+        logRiskEvent('level_double_cross_user', auth.openId, {});
+        sendJson(res, 403, { ok: false, code: 'WIN_TOKEN_FORBIDDEN', error: 'winToken belongs to another user' });
+        return;
+      }
+      const intent = db.adIntents ? db.adIntents[adIntentId] : null;
+      if (!intent) {
+        sendJson(res, 400, { ok: false, code: 'AD_INTENT_INVALID', error: 'invalid ad intent' });
+        return;
+      }
+      if (intent.openId !== auth.openId) {
+        logRiskEvent('level_double_intent_cross_user', auth.openId, {});
+        sendJson(res, 403, { ok: false, code: 'AD_INTENT_FORBIDDEN', error: 'ad intent belongs to another user' });
+        return;
+      }
+      if (intent.placement !== 'win_double_coins' || intent.winToken !== winTokenStr) {
+        logRiskEvent('level_double_intent_mismatch', auth.openId, { placement: intent.placement });
+        sendJson(res, 400, { ok: false, code: 'AD_INTENT_MISMATCH', error: 'ad intent is not bound to this winToken' });
+        return;
+      }
+      const now = Date.now();
+      if (intent.status === 'pending') {
+        if (now > intent.expiresAt) {
+          sendJson(res, 400, { ok: false, code: 'AD_INTENT_EXPIRED', error: 'ad intent expired' });
+          return;
+        }
+        if (wt.claimed || now > wt.expiresAt) {
+          sendJson(res, 400, { ok: false, code: 'WIN_TOKEN_UNAVAILABLE', error: 'winToken is already used or expired' });
+          return;
+        }
+        sendJson(res, 202, {
+          ok: false,
+          pending: true,
+          code: 'AD_VERIFICATION_PENDING',
+          error: 'ad reward verification is pending',
+          retryAfterMs: AD_VERIFICATION_RETRY_MS,
+        });
+        return;
+      }
+      if (
+        intent.status !== 'completed' ||
+        !wt.claimed ||
+        wt.adIntentId !== adIntentId
+      ) {
+        sendJson(res, 400, { ok: false, code: 'AD_INTENT_INVALID', error: 'ad intent was not completed for this winToken' });
+        return;
+      }
+      const reply = {
+        ok: true,
+        bonusCoins: intent.grantedCoins || 0,
+        alreadyGranted: true,
+        user: sanitizeProfile(user),
+      };
+      saveIdempotentReply(user, pathname, requestId, 200, reply);
       scheduleSave();
       sendJson(res, 200, reply);
       return;
     }
 
     if (pathname === '/api/tower/upgrade') {
-      const cached = getIdempotentReply(user, body.requestId);
+      const requestId = normalizeRequestId(body.requestId);
+      const cached = getIdempotentReply(user, pathname, requestId);
       if (cached) {
-        sendJson(res, 200, cached);
+        sendJson(res, cached.status, cached.payload);
         return;
       }
       const towerId = String(body.towerId || '');
@@ -882,16 +1909,17 @@ function createAppServer(options) {
       user.updatedAt = Date.now();
       addLedger(user, 'tower_upgrade', -cost, { towerId, level: curLv + 1 });
       const reply = { ok: true, towerId, level: curLv + 1, cost, user: sanitizeProfile(user) };
-      saveIdempotentReply(user, body.requestId, reply);
+      saveIdempotentReply(user, pathname, requestId, 200, reply);
       scheduleSave();
       sendJson(res, 200, reply);
       return;
     }
 
     if (pathname === '/api/skin/unlock') {
-      const cached = getIdempotentReply(user, body.requestId);
+      const requestId = normalizeRequestId(body.requestId);
+      const cached = getIdempotentReply(user, pathname, requestId);
       if (cached) {
-        sendJson(res, 200, cached);
+        sendJson(res, cached.status, cached.payload);
         return;
       }
       const skinId = String(body.skinId || '');
@@ -913,16 +1941,17 @@ function createAppServer(options) {
       user.skin = skinId;
       user.updatedAt = Date.now();
       const reply = { ok: true, skinId, cost, user: sanitizeProfile(user) };
-      saveIdempotentReply(user, body.requestId, reply);
+      saveIdempotentReply(user, pathname, requestId, 200, reply);
       scheduleSave();
       sendJson(res, 200, reply);
       return;
     }
 
     if (pathname === '/api/achievement/claim') {
-      const cached = getIdempotentReply(user, body.requestId);
+      const requestId = normalizeRequestId(body.requestId);
+      const cached = getIdempotentReply(user, pathname, requestId);
       if (cached) {
-        sendJson(res, 200, cached);
+        sendJson(res, cached.status, cached.payload);
         return;
       }
       const achId = String(body.achievementId || '');
@@ -944,78 +1973,278 @@ function createAppServer(options) {
       user.updatedAt = Date.now();
       addLedger(user, 'achievement_claim', def.rewardCoins, { achievementId: achId });
       const reply = { ok: true, achievementId: achId, rewardCoins: def.rewardCoins, user: sanitizeProfile(user) };
-      saveIdempotentReply(user, body.requestId, reply);
+      saveIdempotentReply(user, pathname, requestId, 200, reply);
       scheduleSave();
       sendJson(res, 200, reply);
       return;
     }
 
     if (pathname === '/api/checkin') {
-      const today = getTodayStr();
-      if (user.lastCheckinDate === today) {
-        sendJson(res, 200, { ok: false, alreadyClaimed: true, coins: 0, user: sanitizeProfile(user) });
+      const requestId = normalizeRequestId(body.requestId);
+      if (!requestId) {
+        sendJson(res, 400, { ok: false, code: 'REQUEST_ID_REQUIRED', error: 'requestId is required' });
         return;
       }
-      const mult = body.withAd ? 3 : 1;
-      const coins = 100 * mult;
+      const cached = getIdempotentReply(user, pathname, requestId);
+      if (cached) {
+        sendJson(res, cached.status, cached.payload);
+        return;
+      }
+      const today = getTodayStr();
+      const withAd = Boolean(body.withAd);
+      if (withAd) {
+        const adIntentId = typeof body.adIntentId === 'string' ? body.adIntentId.trim() : '';
+        if (!adIntentId) {
+          sendJson(res, 400, { ok: false, code: 'AD_PROOF_REQUIRED', error: 'adIntentId from a verified ad callback is required' });
+          return;
+        }
+        const intent = db.adIntents ? db.adIntents[adIntentId] : null;
+        if (!intent || intent.openId !== auth.openId || intent.placement !== 'daily_checkin_3x') {
+          logRiskEvent('checkin_ad_intent_invalid', auth.openId, {});
+          sendJson(res, 400, { ok: false, code: 'AD_INTENT_INVALID', error: 'invalid ad intent' });
+          return;
+        }
+        const now = Date.now();
+        if (intent.status === 'pending') {
+          if (now > intent.expiresAt) {
+            sendJson(res, 400, { ok: false, code: 'AD_INTENT_EXPIRED', error: 'ad intent expired' });
+            return;
+          }
+          sendJson(res, 202, {
+            ok: false,
+            pending: true,
+            code: 'AD_VERIFICATION_PENDING',
+            error: 'ad reward verification is pending',
+            retryAfterMs: AD_VERIFICATION_RETRY_MS,
+          });
+          return;
+        }
+        if (
+          intent.status !== 'completed' ||
+          intent.rewardDay !== today ||
+          user.lastAdCheckinDate !== today
+        ) {
+          sendJson(res, 400, { ok: false, code: 'AD_INTENT_INVALID', error: 'ad intent was not completed for today' });
+          return;
+        }
+        // The SSV callback already credited the ad check-in (300 total, or a 200
+        // top-up if the normal 100-coin check-in had been claimed first).
+        const reply = {
+          ok: true,
+          coins: intent.totalCoins || 300,
+          verifiedBySSV: true,
+          streak: user.checkinStreak || 0,
+          today,
+          user: sanitizeProfile(user),
+        };
+        saveIdempotentReply(user, pathname, requestId, 200, reply);
+        scheduleSave();
+        sendJson(res, 200, reply);
+        return;
+      }
+
+      if (user.lastCheckinDate === today) {
+        const reply = { ok: false, alreadyClaimed: true, coins: 0, user: sanitizeProfile(user) };
+        saveIdempotentReply(user, pathname, requestId, 200, reply);
+        scheduleSave();
+        sendJson(res, 200, reply);
+        return;
+      }
+      const coins = 100;
       user.lastCheckinDate = today;
       user.checkinStreak = (user.checkinStreak || 0) + 1;
       user.coins += coins;
       user.updatedAt = Date.now();
-      addLedger(user, 'daily_checkin', coins, { withAd: Boolean(body.withAd), today });
+      addLedger(user, 'daily_checkin', coins, { withAd: false, today });
+      const reply = { ok: true, coins, streak: user.checkinStreak, today, user: sanitizeProfile(user) };
+      saveIdempotentReply(user, pathname, requestId, 200, reply);
       scheduleSave();
-      sendJson(res, 200, { ok: true, coins, streak: user.checkinStreak, today, user: sanitizeProfile(user) });
+      sendJson(res, 200, reply);
       return;
     }
 
     if (pathname === '/api/endless/start') {
-      pruneStaleState(Date.now());
-      const runToken = crypto.randomBytes(16).toString('hex');
       const now = Date.now();
+      pruneStaleState(now);
+      if (!db.runs || typeof db.runs !== 'object') db.runs = {};
+      const runKeys = Object.keys(db.runs);
+      for (let i = 0; i < runKeys.length; i++) {
+        const oldRun = db.runs[runKeys[i]];
+        if (oldRun && oldRun.openId === auth.openId && oldRun.status === 'active') {
+          oldRun.status = 'superseded';
+          oldRun.supersededAt = now;
+          oldRun.finishedAt = now;
+        }
+      }
+      const runToken = crypto.randomBytes(16).toString('hex');
+      const expiresAt = now + runTtlMs;
       db.runs[runToken] = {
         runToken,
         openId: auth.openId,
         status: 'active',
         createdAt: now,
-        expiresAt: now + RUN_TTL_MS,
+        startedAt: now,
+        expiresAt,
+        lastWave: 0,
+        lastWaveAt: now,
       };
+      bumpMetric(getTodayStr(now), 'endlessStarts', 'all', 1);
       scheduleSave();
-      sendJson(res, 200, { ok: true, runToken });
+      sendJson(res, 200, { ok: true, runToken, startedAt: now, expiresAt });
+      return;
+    }
+
+    if (pathname === '/api/endless/progress') {
+      let requestId = '';
+      if (body.requestId !== undefined) {
+        requestId = normalizeRequestId(body.requestId);
+        if (!requestId) {
+          sendJson(res, 400, { ok: false, code: 'REQUEST_ID_INVALID', error: 'invalid requestId' });
+          return;
+        }
+      }
+      if (requestId) {
+        const cached = getIdempotentReply(user, pathname, requestId);
+        if (cached) {
+          sendJson(res, cached.status, cached.payload);
+          return;
+        }
+      }
+      const now = Date.now();
+      const runToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
+      const run = runToken && db.runs ? db.runs[runToken] : null;
+      if (!run) {
+        sendJson(res, 400, { ok: false, code: 'ENDLESS_RUN_INVALID', error: 'invalid or expired runToken' });
+        return;
+      }
+      if (run.openId !== auth.openId) {
+        logRiskEvent('endless_progress_cross_user', auth.openId, {});
+        sendJson(res, 403, { ok: false, code: 'ENDLESS_RUN_FORBIDDEN', error: 'runToken belongs to another user' });
+        return;
+      }
+      if (run.status !== 'active' || now > run.expiresAt) {
+        logRiskEvent('endless_progress_inactive', auth.openId, { status: run.status });
+        sendJson(res, 400, { ok: false, code: 'ENDLESS_RUN_INVALID', error: 'run is no longer active' });
+        return;
+      }
+      const wave = parseStrictInt(body.wave, 1, MAX_ENDLESS_WAVES);
+      if (wave === null) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_WAVE', error: `wave must be a positive integer up to ${MAX_ENDLESS_WAVES}` });
+        return;
+      }
+      const expectedWave = (run.lastWave || 0) + 1;
+      if (wave !== expectedWave) {
+        logRiskEvent('endless_wave_sequence', auth.openId, { expectedWave, wave });
+        sendJson(res, 400, {
+          ok: false,
+          code: 'INVALID_WAVE_SEQUENCE',
+          error: `wave must be ${expectedWave}`,
+          expectedWave,
+        });
+        return;
+      }
+      const elapsed = now - (run.lastWaveAt || run.startedAt || run.createdAt || now);
+      if (elapsed < endlessMinWaveMs) {
+        const retryAfterMs = Math.max(1, Math.ceil(endlessMinWaveMs - elapsed));
+        logRiskEvent('endless_too_fast', auth.openId, { wave, elapsedMs: elapsed });
+        sendJson(res, 425, {
+          ok: false,
+          code: 'ENDLESS_TOO_FAST',
+          error: 'wave submitted too quickly',
+          retryAfterMs,
+        });
+        return;
+      }
+      run.lastWave = wave;
+      run.lastWaveAt = now;
+      const reply = { ok: true, wave, nextWaveAt: now + endlessMinWaveMs };
+      if (requestId) saveIdempotentReply(user, pathname, requestId, 200, reply);
+      scheduleSave();
+      sendJson(res, 200, reply);
       return;
     }
 
     if (pathname === '/api/endless/finish') {
-      const cached = getIdempotentReply(user, body.requestId);
+      const requestId = normalizeRequestId(body.requestId);
+      if (!requestId) {
+        sendJson(res, 400, { ok: false, code: 'REQUEST_ID_REQUIRED', error: 'requestId is required' });
+        return;
+      }
+      const cached = getIdempotentReply(user, pathname, requestId);
       if (cached) {
-        sendJson(res, 200, cached);
+        sendJson(res, cached.status, cached.payload);
         return;
       }
-      const runToken = String(body.runToken || '').trim();
-      const run = db.runs[runToken];
-      if (!run || run.openId !== auth.openId || run.status !== 'active' || Date.now() > run.expiresAt) {
-        sendJson(res, 400, { ok: false, error: 'invalid or consumed runToken' });
+      const now = Date.now();
+      const runToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
+      const run = runToken && db.runs ? db.runs[runToken] : null;
+      if (!run) {
+        sendJson(res, 400, { ok: false, code: 'ENDLESS_RUN_INVALID', error: 'invalid or expired runToken' });
         return;
       }
-      const reqWaves = clampInt(body.waves, 0, 500);
-      const maxJump = Math.max(60, (user.weeklyEndlessBest || 0) + 60);
-      const waves = Math.min(reqWaves, maxJump);
+      if (run.openId !== auth.openId) {
+        logRiskEvent('endless_finish_cross_user', auth.openId, {});
+        sendJson(res, 403, { ok: false, code: 'ENDLESS_RUN_FORBIDDEN', error: 'runToken belongs to another user' });
+        return;
+      }
+      if (run.status === 'finished' && run.requestId === requestId && run.result) {
+        sendJson(res, 200, Object.assign({}, run.result, { user: sanitizeProfile(user) }));
+        return;
+      }
+      if (run.status !== 'active' || now > run.expiresAt) {
+        logRiskEvent('endless_finish_replay', auth.openId, { status: run.status });
+        sendJson(res, 400, { ok: false, code: 'ENDLESS_RUN_USED', error: 'run is already finished, superseded or expired' });
+        return;
+      }
+      const waves = parseStrictInt(body.waves, 0, MAX_ENDLESS_WAVES);
+      if (waves === null) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_WAVES', error: `waves must be an integer from 0 to ${MAX_ENDLESS_WAVES}` });
+        return;
+      }
+      if (waves !== (run.lastWave || 0)) {
+        logRiskEvent('endless_waves_mismatch', auth.openId, { reportedWaves: waves, serverWave: run.lastWave || 0 });
+        sendJson(res, 400, {
+          ok: false,
+          code: 'ENDLESS_WAVES_MISMATCH',
+          error: 'waves must match the last server-verified wave',
+          serverWave: run.lastWave || 0,
+        });
+        return;
+      }
 
+      const oldWeeklyBest = user.weeklyEndlessBest || 0;
+      const newWeeklyBest = Math.max(oldWeeklyBest, waves);
+      const rawRewardCoins = Math.max(0, newWeeklyBest - oldWeeklyBest) * 25;
+      const endlessDay = getTodayStr(now);
+      const usedToday = user.endlessRewardDate === endlessDay
+        ? Math.max(0, Number(user.endlessRewardCoinsToday) || 0)
+        : 0;
+      const rewardCoins = Math.min(rawRewardCoins, Math.max(0, endlessDailyRewardCap - usedToday));
+      const deferredCoins = Math.max(0, rawRewardCoins - rewardCoins);
+      user.endlessRewardDebt = Math.max(0, Math.floor(Number(user.endlessRewardDebt) || 0)) + deferredCoins;
+      user.endlessRewardDate = endlessDay;
+      user.endlessRewardCoinsToday = usedToday + rewardCoins;
       run.status = 'finished';
-      run.finishedAt = Date.now();
+      run.finishedAt = now;
       run.waves = waves;
-
-      const rewardCoins = waves * 25;
-      user.weeklyEndlessBest = Math.max(user.weeklyEndlessBest || 0, waves);
+      run.requestId = requestId;
+      run.result = { ok: true, waves, rewardCoins };
+      user.weeklyEndlessBest = newWeeklyBest;
       user.endlessBest = Math.max(user.endlessBest || 0, waves);
-      user.stats.obstacles = (user.stats.obstacles || 0) + clampInt(body.obstaclesCleared || 0, 0, 40);
-      user.stats.mysteryBoxes = (user.stats.mysteryBoxes || 0) + clampInt(body.mysteryBoxesCleared || 0, 0, 12);
+      if (rewardCoins > 0) {
+        // Only a new weekly height can contribute gameplay stats, preventing zero-reward replay farming.
+        user.stats.obstacles = (user.stats.obstacles || 0) + clampInt(body.obstaclesCleared || 0, 0, 40);
+        user.stats.mysteryBoxes = (user.stats.mysteryBoxes || 0) + clampInt(body.mysteryBoxesCleared || 0, 0, 12);
+      }
       user.coins += rewardCoins;
-      user.updatedAt = Date.now();
+      user.updatedAt = now;
       recomputeDerivedStats(user);
-      addLedger(user, 'endless_finish', rewardCoins, { runToken, waves });
+      addLedger(user, 'endless_finish', rewardCoins, { waves, rawRewardCoins });
+      bumpMetric(endlessDay, 'endlessFinishes', 'all', 1);
+      bumpMetric(endlessDay, 'endlessRewardCoins', 'all', rewardCoins);
 
-      const reply = { ok: true, waves, rewardCoins, user: sanitizeProfile(user) };
-      saveIdempotentReply(user, body.requestId, reply);
+      const reply = { ok: true, waves, rewardCoins, deferredCoins, user: sanitizeProfile(user) };
+      saveIdempotentReply(user, pathname, requestId, 200, reply);
       scheduleSave();
       sendJson(res, 200, reply);
       return;
@@ -1044,6 +2273,8 @@ function createAppServer(options) {
         sendJson(res, 400, { ok: false, error: 'invalid placement or outcome' });
         return;
       }
+      const adEventDay = getTodayStr();
+      bumpMetric(adEventDay, 'adEvents', `${placement}|${outcome}`, 1);
       db.adEvents.push({
         openId: auth.openId,
         placement,
@@ -1095,4 +2326,10 @@ module.exports = {
   getWeekKey,
   sanitizeNickname,
   loadData,
+  computeWxAdSignature,
+  verifyWxAdSignature,
+  decryptWxAdCallback,
+  computeSsvSignature: computeWxAdSignature,
+  verifySsvSignature: verifyWxAdSignature,
+  decryptWxAdPayload: decryptWxAdCallback,
 };
